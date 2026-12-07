@@ -1,7 +1,7 @@
 {
   "name": "nuthinking-skills",
-  "version": "0.5.0",
-  "description": "nuthinking's agent skills: Product Map (a repo-native map of what your product does), Product Demo (demo videos of product flows that regenerate when the product changes), Site Edit (edit a website from the website, with an AI agent making the change), Design Catalog (extract the design system a vibe-coded app already has and make every screen follow it), and UI Tweaks (a polished Tweaks panel on top of your running app to fine-tune its craft details live, then hand the changes back to the agent).",
+  "version": "0.6.0",
+  "description": "nuthinking's agent skills: Product Map (a repo-native map of what your product does), Product Demo (demo videos of product flows that regenerate when the product changes), Site Edit (edit a website from the website, with an AI agent making the change), Design Catalog (extract the design system a vibe-coded app already has and make every screen follow it), UI Tweaks (a polished Tweaks panel on top of your running app to fine-tune its craft details live, then hand the changes back to the agent), and Right Design (reason about the problem with evidence, step back and explore genuinely different directions before building).",
   "author": {
     "name": "nuthinking",
     "url": "https://github.com/nuthinking"
@@ -32,13 +32,19 @@
     "ui-tweaks",
     "tweaks",
     "tuning-panel",
-    "live-controls"
+    "live-controls",
+    "right-design",
+    "discovery",
+    "user-research",
+    "problem-framing",
+    "alternatives"
   ],
   "skills": [
     "./skills/product-map",
     "./skills/product-demo",
     "./skills/site-edit",
     "./skills/design-catalog",
-    "./skills/ui-tweaks"
+    "./skills/ui-tweaks",
+    "./skills/right-design"
   ]
 }
