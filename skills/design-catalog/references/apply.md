@@ -15,10 +15,10 @@ Apply makes the app follow the catalog. It changes real screens, so it works in 
    An approved contrast decision (`A…`, area `contrast`) changes the value of its colour: declare the token with the decision's `to` instead of its `from`. When `to` is another token already on the scale, retire the failing token and map its usages to that one, like a fold. When `side` is `background`, the token that changes is the background's, and every use of it changes.
 2. **Colour replacements**, one approved group at a time: replace retired classes and literals with the token classes, over the files the scan lists. Re-measure, compare, check. These are the safest changes: with correct tokens nothing moves and every colour change is in the approved mapping.
 3. **Type, spacing and radius snaps**: off-scale sizes to the scale, off-grid padding to the grid, retired radii to the kept ones. These do move layout boxes by a pixel or two; that is the expected effect of the decision, so compare will report layout changes. Check that the only moved elements are the ones carrying the changed value and that nothing wrapped or overflowed; screenshot the screen and look.
-4. **Components**, one family at a time: make the surviving variant the shared component (extend the existing `Button`/`Card`/`Input` with the missing variant rather than creating a new file when one exists), migrate each usage of the other variants to it, delete the retired component file only when the scan shows zero usages. Re-measure after each migrated screen.
+4. **The component library** (approved `U` decisions), one component at a time: build it, then move its usages onto it screen by screen, then retire what it replaces. Details below in *Building the library*. Approved look merges (`B`, `I`, `K`, `P`, `M`) are applied here too: the component is built with the surviving look, so moving a variant-B usage onto it is the approved B→A change.
 5. **Catalog page** ([catalog-page.md](catalog-page.md)) once the components are settled, then `DESIGN.md` and the `AGENTS.md` section ([agent-rules.md](agent-rules.md)).
 
-In batches mode, a batch is one group from the summary (`G1`), reported when done. In all-at-once mode, run through the whole order without pausing, but keep the per-step checks; stop and report at the first failure you cannot fix in place.
+In batches mode, a batch is one group from the summary (`G1`), reported when done; for the library group, one component per batch. In all-at-once mode, run through the whole order without pausing, but keep the per-step checks; stop and report at the first failure you cannot fix in place.
 
 ## The check after every step
 
@@ -50,16 +50,26 @@ Work from the scan's locations (`tailwind.by_category`, `css.colors`, `inline_st
 
 Keep each replacement commit-sized and reversible. If the project uses Prettier or a formatter, run it on touched files so the diff is only the change.
 
-## Component migration
+## Building the library
 
-For a family with variants A (survivor), B and C:
+Each approved `U` decision in `proposals.json` says what to build and from what: `target` (the file), `sources` (the CSS class and its `@apply` utilities, the repeated class strings with their locations, the headless parts and their class strings per file), `copies` (hand-copied look-alikes), `variants`/`sizes`, `retire` (CSS classes to remove at the end), `measured` (the look decisions for this family) and `build_from` (the most-used measured look). `meta.library` says where the app keeps shared UI and what it already has to build with: `folder`, file naming, `as_child` (Radix Slot available), `variants` (cva or tailwind-variants available), `class_merge` (cn/clsx). Templates per primitive, and the Vue, Svelte and Astro forms: [components.md](components.md).
 
-1. Make sure the shared component renders A exactly: compare its measured signature in `proposals.json` with the component's classes; add a variant or size if A is not expressible yet.
-2. For each usage of B or C (the scan's `components[].used_in` and the inline markup the snapshots point at via class strings): replace with the shared component and the right variant. Preserve behaviour: handlers, `type="submit"`, `disabled`, `aria-*`, `data-*`, links via `asChild` or the app's link pattern.
-3. Re-measure the screens touched; compare. Expected: approved style changes on those elements (the B→A differences the decision listed), possibly a height change if A is a different size, which the decision also listed; nothing else.
-4. When no usage of B remains (grep the import and the JSX tag), delete B's file. Never delete first.
+1. **Place.** The app's shared UI folder: `components/ui/` by default, the shadcn alias when shadcn is present, the folder an existing `Button` lives in otherwise. Follow the app's file naming (`button.tsx` or `Button.tsx`). For `action: adopt`, the component exists: extend it with a missing variant if needed, nothing else.
+2. **Build it from today's look.** The class string inside the component is the one the screens use now: the `@apply` utilities of the CSS class, verbatim and in order, or the most-used repeated class string, or the headless part classes the files share. Where the copies differ, the most-used one wins (that is `build_from`); the others are variants only if the owner approved them as variants, otherwise they are the approved look merge. Nothing is restyled.
+3. **Use only what the app already depends on.** `asChild` through Radix `Slot` only when Radix is installed; otherwise a link form (an `href` prop rendering the app's `Link`). Variants through `cva` only when it is installed; otherwise a plain object of class strings. Class merging through the app's `cn()` when it exists; otherwise join strings. Never add a dependency for the library.
+4. **Typecheck, then add it to the catalog page** before migrating anything, and look at it there: every variant and size should render exactly like the screens.
 
-What must not change in a component migration: text, order of elements, keyboard behaviour, form submission, focus management. If migrating a variant would change behaviour (a `<a>` styled as button becoming a `<button>`), keep the element type and style it, or use the component's link form.
+### Migrating usages
+
+One screen (or one file) at a time, for one component:
+
+1. Replace each usage with the component and the right variant: `<button className="btn mt-5" type="submit" disabled={busy}>` becomes `<Button className="mt-5" type="submit" disabled={busy}>`; `<Link href="/create" className="btn">` becomes `<Button asChild><Link href="/create">…</Link></Button>` (or the link form); `<Dialog.Close className="btn-quiet">` becomes `<DialogClose asChild><Button variant="quiet">…</Button></DialogClose>`. A hand-built dialog becomes `<Dialog>` + `<DialogContent>` + `<DialogTitle>`, keeping its own props (`open`, `onOpenChange`, `onOpenAutoFocus`, `aria-describedby`).
+2. **Preserve behaviour**: element types (a link stays a link, a `<button>` stays a button with its `type`; do not add a default `type="button"` that would stop a form submitting), handlers, `disabled`, `aria-*`, `data-*`, refs, form submission, focus (autofocus, focus return on close, `onOpenAutoFocus`), keyboard (Escape closes, Enter submits). Text and element order stay the same.
+3. **Placement stays at the call site** (`mt-5`, `shrink-0`, `w-full`), passed through `className`. A call site that overrode a *look* utility (`className="field rounded-full"`) worked only because `@layer components` loses to utilities; once the classes live in the component, both are utilities and the CSS order decides. Merge with the app's `cn()` (tailwind-merge) if it has one; otherwise make the override a variant or prop. compare.py flags it as an unapproved change on exactly that element if you miss one.
+4. Re-measure the screens touched and compare. **A migration step must show zero unapproved and zero layout changes.** Where a variant-B usage moved onto look A, the changes are the approved B→A ones listed in its look decision, and nothing else. Open dialogs need their opened snapshot re-taken (`snapshot.mjs --open`, or open and collect with a filter).
+5. Typecheck, lint, tests and build; hover, focus and press one migrated instance; for a dialog, open it, Tab through it, close it with Escape and check focus returns to the trigger.
+
+When the scan shows zero uses of a CSS component class (re-run `scan_source.py`; its `uses` count for the class must be 0, outside the catalog page), delete the class from the stylesheet. When no usage of a retired component remains (grep the import and the JSX tag), delete its file. Never delete first. Then re-run the scan once more: the `U` item should be gone from `component_candidates`.
 
 ## Two things that bite on the first step
 
@@ -77,4 +87,4 @@ Revert the step (`git checkout -- <files>` or reset to the noted commit) when a 
 
 ## Finishing a batch
 
-Report per batch, briefly: what changed (groups applied, files touched), the compare result (approved count, zero unapproved, layout changes and why), checks run and their results, and what is next. In all-at-once mode, one report at the end with the same content per group. Update the `Decisions` table in `DESIGN.md` with what was applied, and `.gitignore` with `.design-catalog/` if not yet there. Do not commit; show the user the diff summary and let them commit.
+Report per batch, briefly: what changed (groups applied, files touched, for the library: components created, usages migrated, classes and files retired), the compare result (approved count, zero unapproved, layout changes and why), checks run and their results, and what is next. In all-at-once mode, one report at the end with the same content per group. Update the `Decisions` table in `DESIGN.md` with what was applied, and `.gitignore` with `.design-catalog/` if not yet there. Do not commit; show the user the diff summary and let them commit.

@@ -13,8 +13,10 @@ Writes into --out (default: the parent of the snapshots folder):
     drift.md/json    only with --allowed: values on screen that match none of the tokens declared in those CSS files
 
 Decision IDs: C colours, T type sizes, H headings, F font families, S spacing, R radii, D shadows,
-B buttons, I inputs, K cards, P badges, A text that fails WCAG AA contrast. Each is approved or rejected one by one; compare.py reads the
-approved ones as the allowed before/after mapping.
+B buttons, I inputs, K cards, P badges, M dialogs, A text that fails WCAG AA contrast, U shared components
+(one per primitive the screens rebuild instead of using a component; from the scan's component_candidates
+plus measured families with no component). Each is approved or rejected one by one; compare.py reads the
+approved ones as the allowed before/after mapping (U decisions change no look, so they add nothing to it).
 
 Standard library only.
 """
@@ -972,6 +974,11 @@ BUTTON_KEYS = ("background-color", "color", "border-width", "border-color", "bor
 INPUT_KEYS = ("background-color", "color", "border-width", "border-color", "border-radius", "font-size", "padding-left", "padding-right", "padding-top", "padding-bottom", "box-shadow")
 CARD_KEYS = ("background-color", "border-width", "border-color", "border-radius", "box-shadow", "padding-top", "padding-right", "padding-bottom", "padding-left")
 BADGE_KEYS = ("border-radius", "font-size", "font-weight", "padding-top", "padding-right", "padding-bottom", "padding-left", "text-transform", "letter-spacing", "border-width")
+DIALOG_KEYS = ("background-color", "border-width", "border-color", "border-radius", "box-shadow", "padding-top", "padding-right", "padding-bottom", "padding-left")
+
+
+def is_dialog(e: dict) -> bool:
+    return e.get("role") in ("dialog", "alertdialog") or e.get("t") == "dialog"
 
 
 def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
@@ -1009,7 +1016,7 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
                 sig["height"] = f"{round(h)}px" if tag != "textarea" else "auto"
                 family = tag
             elif kind == "card":
-                if tag in ("button", "a", "input", "nav", "header", "footer", "body", "html", "main", "ul", "ol", "li", "table", "tr", "td", "th", "svg", "img", "select", "textarea"):
+                if tag in ("button", "a", "input", "nav", "header", "footer", "body", "html", "main", "ul", "ol", "li", "table", "tr", "td", "th", "svg", "img", "select", "textarea") or is_dialog(e):
                     continue
                 bg = C.parse(st.get("background-color", ""))
                 has_border = bool(st.get("border-width") and px(st["border-width"]))
@@ -1031,11 +1038,19 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
                 keys = BADGE_KEYS
                 sig = sig_style(st, keys, h)
                 family = "badge"
+            elif kind == "dialog":
+                # an opened dialog: snapshot it after opening (see measuring.md); sizes are recorded, not merged
+                if not is_dialog(e) or w < 120 or h < 60:
+                    continue
+                sig = sig_style(st, DIALOG_KEYS, h)
+                family = "dialog"
             else:
                 continue
             key = json.dumps(sig, sort_keys=True)
-            g = groups.setdefault(key, {"signature": sig, "family": family, "count": 0, "screens": set(), "samples": [], "components": Counter(), "classes": Counter(), "texts": [], "style": st, "colors": Counter()})
+            g = groups.setdefault(key, {"signature": sig, "family": family, "count": 0, "screens": set(), "samples": [], "components": Counter(), "classes": Counter(), "texts": [], "style": st, "colors": Counter(), "widths": Counter()})
             g["count"] += 1
+            if kind == "dialog":
+                g["widths"][f"{round(w)}px"] += 1
             g["screens"].add(sc.name)
             if e.get("rc"):
                 g["components"][e["rc"][0]] += 1
@@ -1056,6 +1071,7 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
         g["components"] = dict(g["components"].most_common(4))
         g["classes"] = [c for c, _ in g["classes"].most_common(3)]
         g["colors"] = [list(k) + [v] for k, v in g["colors"].most_common(6)]
+        g["widths"] = dict(g["widths"].most_common())
         out.append(g)
     out.sort(key=lambda g: -g["count"])
     return out
@@ -1078,7 +1094,7 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
         items.sort(key=lambda g: (-len(g["screens"]), -g["count"]))
         n += 1
         top = items[0]
-        label = {"button": "button", "input": "input", "card": "card", "badge": "badge"}[kind]
+        label = {"button": "button", "input": "input", "card": "card", "badge": "badge", "dialog": "dialog"}[kind]
         fam_label = (fam if fam in ("switch", "icon") else f"{fam} {label}") if kind == "button" else f"{fam}" if kind == "input" else label
         if fam == "icon":
             fam_label = "icon button"
@@ -1141,7 +1157,7 @@ def render_style(st: dict, kind: str) -> str:
         css.append(f"{k}:{v}")
     if st.get("border-width") and not st.get("border-top-style"):
         css.append("border-style:solid")
-    if kind == "card":
+    if kind in ("card", "dialog"):
         css.append("min-width:220px;min-height:72px")
     if kind == "input":
         css.append("min-width:200px")
@@ -1155,6 +1171,131 @@ def render_style(st: dict, kind: str) -> str:
     else:
         css.append("display:block;width:260px")
     return ";".join(css)
+
+
+# ------------------------------------------------------------------ shared components (the library)
+
+LIB_NAMES = {"button": "Button", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
+MEASURED_AREA = {"button": "button", "input": "input", "textarea": "input", "select": "input", "card": "card", "badge": "badge", "dialog": "dialog"}
+
+
+def library_place(scan: dict | None) -> dict:
+    """Where the app keeps shared UI, how its component files are named, and what it already has to build with."""
+    p = (scan or {}).get("project", {})
+    src = p.get("src_dir") or "src"
+    base = (src.rstrip("/") + "/") if src not in (".", "") else ""
+    folder = None
+    alias = ((p.get("shadcn") or {}).get("aliases") or {}).get("ui")
+    if alias and alias.startswith("@/"):
+        folder = base + alias[2:]
+    for x in (scan or {}).get("component_library") or []:
+        if folder is None and "/ui/" in "/" + x["file"]:
+            folder = os.path.dirname(x["file"])
+    folder = folder or base + "components/ui"
+    fw = p.get("framework") or ""
+    # name files like the folder they go in, else like the app's other component files
+    comps = (scan or {}).get("components", [])
+    comp_files = [os.path.basename(c["file"]) for c in comps if os.path.dirname(c["file"]) == folder] or [os.path.basename(c["file"]) for c in comps if c.get("in_component_dir")]
+    pascal = sum(1 for f in comp_files if f[:1].isupper()) > len(comp_files) / 2
+    ext = ".vue" if fw in ("vue", "nuxt") else ".svelte" if fw in ("svelte", "sveltekit") else ".astro" if fw == "astro" and not p.get("react") else ".tsx" if p.get("typescript") else ".jsx"
+    if ext in (".vue", ".svelte", ".astro"):
+        pascal = True
+    ui = set(p.get("ui_libraries") or [])
+    helpers = set(p.get("class_helpers") or [])
+    slot = "Slot from radix-ui" if "radix-ui" in ui else "Slot from @radix-ui/react-slot" if "@radix-ui/react-slot" in ui else None
+    variants = "cva" if {"class-variance-authority", "cva"} & helpers else "tailwind-variants" if "tailwind-variants" in helpers else None
+    merge = "cn() with clsx + tailwind-merge" if {"clsx", "tailwind-merge"} <= helpers else "clsx" if "clsx" in helpers else "classnames" if "classnames" in helpers else None
+    return {"folder": folder, "pascal_files": pascal, "ext": ext, "react": bool(p.get("react")) and ext in (".tsx", ".jsx"),
+            "as_child": slot, "variants": variants, "class_merge": merge, "styling": p.get("styling") or []}
+
+
+def short_evidence(c: dict) -> str:
+    """The one clause the owner reads: 'class .btn, 23 uses in 12 files, 1 hand-copied variant'."""
+    bits = []
+    css = [s for s in c.get("sources", []) if s["type"] == "css-class"]
+    if len(css) == 1:
+        n = len(css[0]["files"])
+        bits.append(f"class .{css[0]['class']}, {css[0]['uses']} use{'s' if css[0]['uses'] != 1 else ''} in {n} file{'s' if n != 1 else ''}")
+    elif css:
+        bits.append("classes " + " and ".join(f".{s['class']} ({s['uses']} in {len(s['files'])} files)" for s in css))
+    for s in c.get("sources", []):
+        n = len(s.get("files", []))
+        if s["type"] == "inline":
+            bits.append(f"written out by hand {s['uses']} times in {n} files" + (f", {s['looks']} looks" if s["looks"] > 1 else ""))
+        elif s["type"] == "headless":
+            bits.append(f"{'same structure' if s['same_structure'] else 'assembled by hand'} in {n} files")
+        elif s["type"] == "component":
+            bits.append(f"{s['component']} does the same job")
+        elif s["type"] == "measured":
+            bits.append(f"{s['count']} on {len(s['screens'])} screens in {s['looks']} look{'s' if s['looks'] != 1 else ''}, no component")
+    if c.get("copies"):
+        bits.append(f"{len(c['copies'])} hand-copied variant{'s' if len(c['copies']) != 1 else ''}")
+    if c.get("existing") and c["existing"].get("file"):
+        bits.append(f"bypasses {c['existing']['file']}")
+    return ", ".join(bits)
+
+
+def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dict], dict]:
+    """One decision per primitive the app rebuilds instead of using a component: the scan's candidates (CSS
+    component classes, repeated markup, hand-assembled headless primitives, second components) plus measured
+    families that have no component. The default answer is yes even when every copy looks the same."""
+    place = library_place(scan)
+    cands = [dict(c) for c in (scan or {}).get("component_candidates") or []]
+    library = (scan or {}).get("component_library") or []
+    have = {c["kind"] for c in cands} | {x["kind"] for x in library}
+    measured_by_area = defaultdict(list)
+    for d in comp_dec:
+        measured_by_area[d["area"]].append(d)
+    # a family measured on screen that no component renders and the scan did not already report
+    for area, ds in measured_by_area.items():
+        kinds = sorted({d["family"] for d in ds} & {"input", "textarea", "select"}) if area == "input" else [area]
+        for kind in kinds:
+            if kind in have or kind not in LIB_NAMES:
+                continue
+            fam = [d for d in ds if area != "input" or d["family"] == kind]
+            variants = [v for d in fam for v in d["variants"] if not (area == "button" and d["family"] == "switch")]
+            if not variants:
+                continue
+            count = sum(v["count"] for v in variants)
+            screens = sorted({s for v in variants for s in v["screens"]})
+            if len(screens) < 2 and count < 3:
+                continue
+            comps = sorted({c for v in variants for c in v["components"]})
+            cands.append({"name": LIB_NAMES[kind], "kind": kind, "action": "create", "existing": None, "uses": count, "files": [], "copies": [], "variants": [], "sizes": [],
+                          "sources": [{"type": "measured", "count": count, "screens": screens, "looks": len(variants), "components": comps}],
+                          "evidence": f"{LIB_NAMES[kind]}: {count} measured on {len(screens)} screens in {len(variants)} look{'s' if len(variants) != 1 else ''}, " + (f"rendered by {', '.join(comps)} and inline markup" if comps else "all inline markup") + ("" if scan else "; source not scanned")})
+    decisions = []
+    for i, c in enumerate(cands, 1):
+        area = MEASURED_AREA.get(c["kind"])
+        measured = [d for d in measured_by_area.get(area, []) if area != "input" or d["family"] == c["kind"]]
+        looks = [dict(v, render=css) for d in measured for v, css in zip(d["variants"], d["render"])]
+        top = max(looks, key=lambda v: (len(v["screens"]), v["count"]), default=None)
+        name = c["name"]
+        file_name = (name if place["pascal_files"] else re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()) + place["ext"]
+        target = c["existing"]["file"] if c.get("existing") and c["existing"].get("file") else f"{place['folder']}/{file_name}"
+        classes = [s["class"] for s in c.get("sources", []) if s["type"] == "css-class"]
+        look = f"today's most-used look ({describe_sig(area or 'card', top['signature'])}, {top['count']}× on {len(top['screens'])} screen{'s' if len(top['screens']) != 1 else ''})" if top else "today's most-used look"
+        if c["action"] == "adopt":
+            proposal = f"Use {name} from {target} everywhere: move the {c['uses']} places that rebuild it onto it, adding a variant only for a look it cannot express yet."
+        else:
+            vs = [v for v in c.get("variants", []) if v != "default"]
+            proposal = f"Create {name} in {target}, built from {look} so nothing on screen moves" + (f", with variants for {', '.join(vs)}" if vs else "") + (f" and sizes {', '.join(c['sizes'])}" if c.get("sizes") else "") + f"; move the {c['uses']} uses onto it, one screen at a time."
+        if classes:
+            proposal += f" Retire .{', .'.join(classes)} once nothing uses {'them' if len(classes) > 1 else 'it'}."
+        if c.get("copies"):
+            hint = sorted({x for cp in c["copies"] for x in cp.get("colors", [])})
+            proposal += f" The hand copy{' with ' + ', '.join(hint) if hint else ''} becomes a variant, after you confirm it is one."
+        if measured and any(d["action"] == "merge" for d in measured):
+            proposal += f" Which look survives is decided in {', '.join(d['id'] for d in measured if d['action'] == 'merge')}."
+        decisions.append({
+            "id": f"U{i}", "area": "component", "kind": c["kind"], "action": c["action"], "name": name, "title": name,
+            "evidence": c.get("evidence") or name, "short": short_evidence(c), "proposal": proposal, "target": target,
+            "existing": c.get("existing"), "uses": c["uses"], "files": c.get("files", []), "sources": c.get("sources", []), "copies": c.get("copies", []),
+            "variants": c.get("variants", []), "sizes": c.get("sizes", []), "retire": classes, "measured": [d["id"] for d in measured],
+            "build_from": top,
+            "approved": None, "note": "",
+        })
+    return decisions, {**place, "existing": library, "scanned": scan is not None}
 
 
 # ------------------------------------------------------------------ drift
@@ -1360,7 +1501,7 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
         add("shadows", "One shadow", "; ".join(f"replace `{d['from_normalized']}` ({d['count']}×) with `{d['to_normalized']}`" for d in dsh) + ".", dsh, "shadows")
 
     # components
-    for area, key, title in (("button", "buttons", "One look per button kind"), ("input", "inputs", "One input look"), ("card", "cards", "One card"), ("badge", "badges", "One badge shape")):
+    for area, key, title in (("button", "buttons", "One look per button kind"), ("input", "inputs", "One input look"), ("card", "cards", "One card"), ("badge", "badges", "One badge shape"), ("dialog", "dialogs", "One dialog look")):
         items = [d for d in by_area[area] if d["action"] == "merge"]
         if not items:
             continue
@@ -1370,6 +1511,18 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
             comps = sorted({c for v in d["variants"] for c in v["components"]})
             lines.append(f"{fam}: {len(d['variants'])} looks" + (f" ({', '.join(comps)} and inline markup)" if comps else " (inline markup)") + f", use variant 1 ({describe_sig(area, d['survivor']['signature'])})")
         add(key, title, "; ".join(lines) + ".", items, "components")
+
+    # the library: always asked, after the token groups, one answer per component
+    lib = by_area["component"]
+    existing = meta.get("library", {}).get("existing") or []
+    have = ", ".join(f"{x['name']} ({x['file']})" for x in existing if x["kind"] not in {d["kind"] for d in lib})
+    if lib:
+        items = "; ".join(f"{d['id']} {d['name']} ({d['short']})" for d in lib)
+        add("library", "Shared components", f"The screens rebuild these instead of using a component: {items}. Each becomes one component (or uses the one that exists), built from today's look so nothing on screen moves, and every use moves onto it." + (f" Already shared and used: {have}." if have else "") + " Answer per component (\"U1 yes, U3 no\").", lib, "library")
+    elif not meta.get("library", {}).get("scanned"):
+        add("library", "Shared components", "Source not scanned, so components were not checked. Run scan_source.py and analyse again.", [], "info")
+    else:
+        add("library", "Shared components", (f"Every shared piece is already a component ({have})" if have else "No repeated buttons, fields, dialogs, cards or badges found") + ". Nothing to decide.", [], "info")
     return groups
 
 
@@ -1402,7 +1555,7 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
         lines.append(f"### {g['id']} {g['title']}")
         for did in g["decisions"]:
             d = dec[did]
-            lines.append(f"- {did}: {d['proposal']}")
+            lines.append(f"- {did}: " + (f"{d['evidence']}. " if d["area"] == "component" else "") + d["proposal"])
         lines.append("")
     if result.get("drift"):
         dr = result["drift"]
@@ -1470,16 +1623,25 @@ def build_visual(title: str, result: dict) -> str:
             body = "<div class=row>" + "".join(f"<span class=step><span style='display:inline-block;width:40px;height:40px;border:2px solid {'#3b5bdb' if x['kept'] else '#b4540a'};border-radius:{'999px' if x['px'] is None else str(x['px']) + 'px'}'></span>{esc(x['radius'] if x['px'] is None else fmt_px(x['px']))} · {x['count']}×{'' if x['kept'] else ' ✕'}</span>" for x in meta["radius"]["scale"]) + "</div>"
         elif key == "shadows":
             body = "<div class=row>" + "".join(f"<span class=step><span style='display:inline-block;width:90px;height:50px;background:#fff;border-radius:8px;box-shadow:{esc(x['shadow'])}'></span>{x['count']}×{'' if x['kept'] else ' ✕'}</span>" for x in meta["shadow"]["scale"]) + "</div>"
-        elif key in ("buttons", "inputs", "cards", "badges"):
+        elif key == "library":
+            rows = []
+            for d in items:
+                cps = "".join(f"<div class=mono>hand copy {esc(cp['file'])}:{cp['line']} · {esc(' '.join(cp['extra'][:6]))}</div>" for cp in d["copies"][:3])
+                sample = ""
+                if d.get("build_from") and d["build_from"].get("render"):
+                    sample = f"<span>built from</span><span class=box style='{esc(d['build_from']['render'])}'>{esc((d['build_from'].get('texts') or [d['name']])[0])}</span>"
+                rows.append(f"<div class=sample style='max-width:none;margin-bottom:12px'><span><b>{esc(d['id'])} {esc(d['name'])}</b> → <span class=mono>{esc(d['target'])}</span></span><span>{esc(d['evidence'])}</span>{cps}{sample}</div>")
+            body = "".join(rows)
+        elif key in ("buttons", "inputs", "cards", "badges", "dialogs"):
             blocks = []
             for d in items:
                 cards = []
                 for i, (v, css) in enumerate(zip(d["variants"], d["render"])):
-                    text = v["texts"][0] if v.get("texts") else {"button": "Button", "input": "", "card": "", "badge": "Badge"}[d["area"]]
+                    text = v["texts"][0] if v.get("texts") else {"button": "Button", "input": "", "card": "", "badge": "Badge", "dialog": ""}[d["area"]]
                     if d["area"] == "input":
                         box = f"<input class=box style='{esc(css)}' value='{esc(text or 'Input text')}' readonly>"
-                    elif d["area"] == "card":
-                        box = f"<div class=box style='{esc(css)};display:block'><div style='font-weight:600;margin-bottom:4px'>Card title</div><div style='font-size:13px;color:#666'>Supporting text</div></div>"
+                    elif d["area"] in ("card", "dialog"):
+                        box = f"<div class=box style='{esc(css)};display:block'><div style='font-weight:600;margin-bottom:4px'>{'Dialog' if d['area'] == 'dialog' else 'Card'} title</div><div style='font-size:13px;color:#666'>Supporting text</div></div>"
                     else:
                         box = f"<span class=box style='{esc(css)}'>{esc(text)}</span>"
                     comp = next(iter(v["components"]), None)
@@ -1517,10 +1679,11 @@ def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: 
         for m in d["members"]:
             color_names[m["hex"]] = fam
     comp_dec = []
-    for kind, prefix in (("button", "B"), ("input", "I"), ("card", "K"), ("badge", "P")):
+    for kind, prefix in (("button", "B"), ("input", "I"), ("card", "K"), ("badge", "P"), ("dialog", "M")):
         comp_dec.extend(family_decisions(kind, prefix, collect_signatures(screens, kind), color_names))
-    decisions = color_dec + type_dec + sp_dec + r_dec + sh_dec + comp_dec
-    meta = {"colors": color_meta, "typography": type_meta, "spacing": sp_meta, "radius": r_meta, "shadow": sh_meta}
+    lib_dec, lib_meta = library_decisions(scan, comp_dec)
+    decisions = color_dec + type_dec + sp_dec + r_dec + sh_dec + comp_dec + lib_dec
+    meta = {"colors": color_meta, "typography": type_meta, "spacing": sp_meta, "radius": r_meta, "shadow": sh_meta, "library": lib_meta}
     groups = build_groups(decisions, meta, tokens)
     result = {
         "version": 1,

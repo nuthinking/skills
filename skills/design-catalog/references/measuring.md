@@ -16,7 +16,7 @@ The design language is what the app renders, not what the source says. Vibe-code
 python3 <skill>/scripts/scan_source.py <app-root> --md
 ```
 
-Writes `.design-catalog/scan.json` and prints a summary: stack, routes, components with usage counts, Tailwind classes by category, CSS values, custom properties, inline styles, drift signals. Read the summary; it tells you the styling system, whether shadcn or another library is present, whether tokens already exist (`semantic_tokens_defined`), and which component kinds have several implementations. In a monorepo, run it on the app package, not the repo root.
+Writes `.design-catalog/scan.json` and prints a summary: stack, routes, components with usage counts, Tailwind classes by category, CSS values, custom properties, inline styles, drift signals. Read the summary; it tells you the styling system, whether shadcn or another library is present, whether tokens already exist (`semantic_tokens_defined`), and which component kinds have several implementations. Its **Component candidates** section lists the primitives the screens rebuild instead of using a component: CSS component classes (`@layer components`, `@apply`) with their uses and hand-copied look-alikes, buttons, inputs and cards written out by hand in several files, and headless primitives (Radix, Headless UI, Base UI, Ark) assembled by hand in several files. It works from source alone, so a dialog that is closed whenever you measure is still found; use it to decide which overlays to open in step 3. In a monorepo, run it on the app package, not the repo root.
 
 Add `.design-catalog/` to `.gitignore` if it is not there (it holds working files only).
 
@@ -52,9 +52,17 @@ window.__dc = { filter: "main form", label: "tasks-101-input-focus" }
 
 followed by the collector. Do this for a handful of elements where behaviour must be preserved (focus ring colour, hover shade); it is evidence for `DESIGN.md`, not input to the clustering.
 
+**Open dialogs** are measured as their own snapshot, because closed ones are not on screen. For each dialog the scan lists (one per distinct size or variant is enough), open it, then collect only the dialog:
+
+```js
+window.__dc = { filter: "[role=dialog], [role=alertdialog], dialog[open]", label: "settings-delete-open__1280" }
+```
+
+With `snapshot.mjs`, `--open "/settings::button[data-delete]"` clicks the trigger after snapshotting `/settings`, saves the opened dialog as `settings__1280__open-1`, and presses Escape. The analysis groups these into a measured dialog family (`M` decisions, with their widths as sizes); the shared structure that never shows (overlay, close button) comes from the scan.
+
 ### What the collector cannot see
 
-Pseudo-elements, `::placeholder` styles, hover and focus unless triggered, content behind interaction (modals, menus) unless opened first, and production builds lose component names. Elements inside closed `<details>` or `display:none` are skipped by design.
+Pseudo-elements, `::placeholder` styles, hover and focus unless triggered, content behind interaction (dialogs, menus) unless opened first (the scan still finds them in the source), and production builds lose component names. Elements inside closed `<details>` or `display:none` are skipped by design.
 
 ## 4. Analyse
 

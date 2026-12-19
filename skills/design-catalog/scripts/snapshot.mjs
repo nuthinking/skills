@@ -12,11 +12,14 @@
 //   --storage-state <file>  Playwright storage state (cookies/localStorage) for a logged-in session
 //   --cookie name=value     repeatable; set on the base URL's domain
 //   --screenshot            also save a full-page PNG next to each snapshot
+//   --open <path>::<sel>    repeatable; after snapshotting <path>, click <sel> (a CSS selector for a dialog,
+//                           sheet or popover trigger), wait, and snapshot only the opened dialog
+//                           ([role=dialog], [role=alertdialog], dialog[open]) as <name>__open-<n>; then Escape
 //   --wait <ms>             extra settle time after load (default 600)
 //   --headed                show the browser
 //
 // Resolution order: playwright, playwright-core, puppeteer, puppeteer-core, from the current project
-// first, then globally. When none is available it exits 2 with instructions for the receiver flow.
+// first, then globally. puppeteer-core uses PUPPETEER_EXECUTABLE_PATH, else the installed Chrome. When none is available it exits 2 with instructions for the receiver flow.
 // Standard library plus whichever browser driver the project already has; nothing is installed.
 
 import fs from "node:fs";
@@ -27,7 +30,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const flags = {};
-const lists = { "--paths": [], "--viewport": [], "--scheme": [], "--cookie": [] };
+const lists = { "--paths": [], "--viewport": [], "--scheme": [], "--cookie": [], "--open": [] };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a in lists) { while (args[i + 1] && !args[i + 1].startsWith("--")) lists[a].push(args[++i]); continue; }
@@ -44,6 +47,34 @@ const out = path.resolve(flags["--out"] || ".design-catalog/snapshots");
 const wait = Number(flags["--wait"] || 600);
 fs.mkdirSync(out, { recursive: true });
 const collector = fs.readFileSync(path.join(here, "collect-styles.js"), "utf8");
+const opens = lists["--open"].map((o) => { const i = o.indexOf("::"); return i < 0 ? null : { path: o.slice(0, i), selector: o.slice(i + 2) }; }).filter(Boolean);
+const DIALOG = "[role=dialog], [role=alertdialog], dialog[open]";
+
+// open each trigger listed for this path and snapshot only the dialog it opens
+const snapshotOpened = async (page, p, name, results, sleep) => {
+  let n = 0;
+  for (const o of opens.filter((x) => x.path === p)) {
+    const label = `${name}__open-${++n}`;
+    try {
+      await page.click(o.selector);
+      await page.waitForSelector(DIALOG, { timeout: 5000 });
+      await sleep(wait);
+      await page.evaluate((f) => { window.__dc = { endpoint: null, filter: f }; }, DIALOG);
+      const snap = JSON.parse(await page.evaluate(collector));
+      if (snap.error) throw new Error(snap.error);
+      snap.label = label;
+      fs.writeFileSync(path.join(out, label + ".json"), JSON.stringify(snap));
+      if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, label + ".png") });
+      results.push({ name: label, elements: snap.elements.length, ok: true });
+      console.log(`${label}: ${snap.elements.length} elements (opened ${o.selector})`);
+      await page.keyboard.press("Escape");
+      await sleep(300);
+    } catch (e) {
+      results.push({ name: label, ok: false, error: e.message });
+      console.error(`${label}: FAILED to open ${o.selector}: ${e.message.split("\n")[0]}`);
+    }
+  }
+};
 
 const tryRequire = (name) => {
   for (const from of [path.join(process.cwd(), "package.json"), import.meta.url]) {
@@ -60,7 +91,10 @@ const fileNameFor = (p, vp, scheme) => {
 };
 
 const pw = tryRequire("playwright") || tryRequire("playwright-core");
-const pp = pw ? null : tryRequire("puppeteer") || tryRequire("puppeteer-core");
+const ppFull = pw ? null : tryRequire("puppeteer");
+const pp = pw ? null : ppFull || tryRequire("puppeteer-core");
+// puppeteer-core ships no browser: use PUPPETEER_EXECUTABLE_PATH, else the installed Chrome
+const ppLaunch = ppFull ? {} : process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : { channel: "chrome" };
 
 if (!pw && !pp) {
   console.error(`No browser driver found (playwright, playwright-core, puppeteer or puppeteer-core) in this project or globally.
@@ -103,6 +137,7 @@ const run = async () => {
             if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true });
             results.push({ name, elements: snap.elements.length, ok: true });
             console.log(`${name}: ${snap.elements.length} elements`);
+            await snapshotOpened(page, p, name, results, (ms) => page.waitForTimeout(ms));
           } catch (e) {
             results.push({ name, ok: false, error: e.message });
             console.error(`${name}: FAILED ${e.message.split("\n")[0]}`);
@@ -113,7 +148,7 @@ const run = async () => {
     }
     await browser.close();
   } else {
-    const browser = await pp.launch({ headless: !flags["--headed"] });
+    const browser = await pp.launch({ headless: !flags["--headed"], ...ppLaunch });
     const page = await browser.newPage();
     if (lists["--cookie"].length) {
       const u = new URL(base);
@@ -137,6 +172,7 @@ const run = async () => {
             if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true });
             results.push({ name, elements: snap.elements.length, ok: true });
             console.log(`${name}: ${snap.elements.length} elements`);
+            await snapshotOpened(page, p, name, results, (ms) => new Promise((r) => setTimeout(r, ms)));
           } catch (e) {
             results.push({ name, ok: false, error: e.message });
             console.error(`${name}: FAILED ${e.message.split("\n")[0]}`);

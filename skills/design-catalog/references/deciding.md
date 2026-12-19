@@ -1,6 +1,6 @@
 # Deciding what the design system is
 
-Measurement gives clusters and counts. Deciding gives a design system: which values are the intended ones, what they are called, and which components exist. This is the step where "preserve the look" and "fix the drift" have to be told apart, and the user is the one who knows which is which. Your job is to make each decision easy to take and impossible to misunderstand.
+Measurement gives clusters and counts. Deciding gives a design system: which values are the intended ones, what they are called, and which components the screens are built from. This is the step where "preserve the look" and "fix the drift" have to be told apart, and the user is the one who knows which is which. Your job is to make each decision easy to take and impossible to misunderstand.
 
 ## Intent versus accident
 
@@ -28,7 +28,7 @@ Prefer the value that is most used, then the one defined in an existing token or
 
 If the app already has semantic tokens (shadcn's `--background`, `--primary`, `--muted-foreground`; a `@theme` block; a `tailwind.config` `extend.colors`), the system already exists and the drift is code that bypasses it. Then the decisions are "map these strays onto these existing tokens", not "invent tokens". `analyze.py` marks clusters that match an existing token. Keep the existing names even when they are not what you would have chosen; renaming a token system is churn the user did not ask for.
 
-Likewise for components: if `components/ui/button.tsx` exists with `cva` variants, that is the button. The inline `<button className="bg-indigo-500 ...">` elsewhere migrates to it, and missing looks become variants of it. Only when no shared component exists do you create one, and then you build it from the most-used measured variant so existing screens barely move.
+Likewise for components: if `components/ui/button.tsx` exists with `cva` variants, that is the button. The inline `<button className="bg-indigo-500 ...">` elsewhere migrates to it, and missing looks become variants of it. See *Components* below for when to create one.
 
 ## Relaying decisions
 
@@ -49,13 +49,22 @@ Semantic names describe the job, not the colour: `text`, `text-muted`, `border`,
 
 Spacing stays Tailwind's numeric scale; do not invent `space-md`. Radii: `--radius-control` (buttons, inputs, badges) and `--radius-card` (cards, dialogs), plus `full`, cover almost every app; add a third only when the measured scale really has three steps. Shadows: `--shadow-card` and, if present, `--shadow-popover`. Type: keep Tailwind's size classes; document the roles (page title, section title, body, caption) in `DESIGN.md` rather than inventing classes.
 
-## Components: when two things are one
+## Components: one per primitive the app uses
 
-Merge when the elements mean the same thing to the user and behave the same: every "primary action" button is one component with one variant; every priority badge is one component with colour variants; every container with a border, radius and padding that groups content is a card.
+The design system this skill leaves behind includes a small library: one canonical component for each primitive the app actually uses, so screens use `<Button>`, `<Input>`, `<Dialog>` instead of repeating styles. **This is the default even when every copy already looks the same.** A consistent look written as a CSS class (`.btn` via `@apply`), a class string pasted into twelve files, or the same Radix dialog assembled by hand in four files is consistent today and drifts tomorrow: a class cannot have typed variants, cannot render a link or a dialog trigger as a button, and does not stop the next person copying it (the hand-copied `.btn` with a red background is how it starts). Measured looks decide *which look* a component has; they do not decide *whether* it exists.
 
-Do not merge when they do different jobs that happen to look similar: a nav link and a button; a stat tile and a card; a tag you can remove and a status badge. Do not merge a one-off that is correct as a one-off (the login card being wider). When a page-specific element looks like a near-miss of a shared component, the fix is usually to use the shared component, not to create a `variant="login"`.
+So the analysis always ends with one decision group, "Shared components" (`U1`…), after the token groups. Each item names a primitive and its evidence from the source scan, which sees what screens never show (a closed dialog): "Button: class .btn, 23 uses in 12 files, 1 hand-copied variant"; "Dialog: same structure in 4 files". Typical set: Button (variants, sizes, a link or `asChild` form), Input/Field (plus Textarea and Select if used), Dialog (sizes, title, close), Card, Badge or Chip. Only what the app uses; nothing aspirational, no component "for completeness".
 
-Prefer composition over props when a component would otherwise grow a boolean for every page: `Card` with `CardHeader`/`CardContent` children, not `Card` with `title`, `subtitle`, `action`, `footer`, `compact`, `bordered`, `elevated` props. Keep APIs the app already has (shadcn's shapes) rather than inventing new ones.
+Before relaying, read each item against the code:
+
+- **Reuse the library that exists.** If the app has shadcn or a `components/ui/` folder, the item is "use it everywhere" (`action: adopt`), with missing looks as variants of it. Never build a parallel `Button` next to an existing one.
+- **Do not merge things that do different jobs.** The scan groups by element and utilities; you split by meaning. A selectable chip (`aria-pressed`, an `on ?` class) is not a button; a nav link is not a button; a stat tile is not a card; a removable tag is not a status badge. Drop or rename items that are not one primitive, and say so.
+- **Hand copies are variants only if the owner says so.** The red copy of `.btn` is probably `variant="danger"`; ask in the same answer.
+- **One-offs stay one-offs.** The login card being wider is a `className` on `Card`, not a `variant="login"`.
+
+Ask it as one question with per-component answers: "U1 Button, U2 Input, U3 Dialog: make these components? Recommend yes to all." An answer per component is recorded on each `U` decision; a plain "yes" approves the group.
+
+Merge looks when the elements mean the same thing and behave the same: every "primary action" button is one component with one variant; every priority badge is one component with colour variants. Prefer composition over props when a component would otherwise grow a boolean for every page: `Card` with `CardHeader`/`CardContent` children, `Dialog` with `DialogContent`/`DialogTitle`, not `Card` with `title`, `subtitle`, `action`, `footer`, `compact`, `bordered` props. Keep APIs the app already has (shadcn's shapes) rather than inventing new ones.
 
 ## What stays out of scope
 
