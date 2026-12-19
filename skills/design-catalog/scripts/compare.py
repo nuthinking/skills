@@ -19,6 +19,9 @@ Elements present on one side only are listed as added/removed.
 Exit code 0 when there are no layout regressions and no unapproved style changes, 1 otherwise.
 Use --all-approved to treat every decision in the mapping as approved (when the user chose "all at once").
 
+One value inside an approved decision can be held back: set "keep": true on that entry of its `members`
+(colours, headings) or `variants` (button, input, card, badge looks). The rest still merges.
+
 Decisions added to the mapping by hand need only {id, area, from, to, approved, note}; area is color,
 font_size, font_weight, radius, spacing or shadow, and `from` may be a list. A decision that cannot be
 read is skipped with a warning (stderr and the report) and approves nothing.
@@ -156,7 +159,8 @@ class Mapping:
     def _colors_from(self, d: dict, to: C.Color) -> int:
         """Every colour a decision retires, from its members and from a hand-written `from`."""
         n = 0
-        values = [m.get("value") or m.get("hex") if isinstance(m, dict) else m for m in d.get("members") or []] + as_list(d.get("from"))
+        # a member marked "keep": true stays as it is: the rest of the group still merges
+        values = [m.get("value") or m.get("hex") if isinstance(m, dict) else m for m in d.get("members") or [] if not (isinstance(m, dict) and m.get("keep"))] + as_list(d.get("from"))
         for v in values:
             frm = C.parse(str(v)) if v is not None else None
             if frm:
@@ -208,6 +212,8 @@ class Mapping:
         elif area == "heading":
             s = d.get("survivor") or {}
             for m in d.get("members") or []:
+                if m.get("keep"):
+                    continue
                 if m.get("size") and s.get("size"):
                     self.lengths["font-size"].append((float(m["size"]), float(s["size"]), did))
                 c_from, c_to = C.parse(m.get("color") or ""), C.parse(s.get("color") or "")
@@ -216,6 +222,8 @@ class Mapping:
         elif area in ("button", "input", "card", "badge", "dialog"):
             surv = (d.get("survivor") or {}).get("signature", {})
             for v in (d.get("variants") or [])[1:]:
+                if v.get("keep"):
+                    continue  # this look stays as it is
                 sig = v.get("signature", {})
                 for k in set(sig) | set(surv):
                     a, b = sig.get(k), surv.get(k)

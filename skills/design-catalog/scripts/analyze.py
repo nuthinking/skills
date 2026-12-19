@@ -90,6 +90,20 @@ def color_key(value: str) -> str:
     return C.to_hex(c) if c else value
 
 
+GREY_FAMILIES = ("gray", "zinc", "slate", "neutral", "stone", "mauve", "mist", "olive", "taupe")
+
+
+def is_grey(cl: dict) -> bool:
+    """A grey, even a cool or warm one: next to no chroma, or a value of one of Tailwind's grey palettes
+    (slate-100 has a blue cast and is still a grey). Pale tints of a real colour are not."""
+    if C.to_oklch(cl["parsed"])[1] < 0.008:
+        return True
+    for m in cl.get("members", [])[:1]:
+        for t in m.get("tailwind", [])[:1]:
+            return t.split("-")[0] in GREY_FAMILIES
+    return False
+
+
 def hue_group_name(h: float) -> str:
     if h >= 345 or h < 36:
         return "danger"
@@ -121,6 +135,8 @@ class Screen:
         self.children = defaultdict(list)
         for e in self.elements:
             self.children[e.get("p", -1)].append(e["i"])
+        self.voters = self.elements  # set by one_vote_per_screen() once every snapshot is loaded
+        self.repeat_of = None
         self.png = next((p for p in (os.path.splitext(path)[0] + ".png",) if os.path.exists(p)), None)
         # what is painted behind the collected root: the collector records it; older snapshots assume the
         # default white canvas in light mode and leave dark mode unchecked
@@ -196,7 +212,27 @@ def load_screens(folder: str) -> list[Screen]:
             continue
         if isinstance(data, dict) and data.get("version") == 1 and "elements" in data:
             screens.append(Screen(f, data))
+    one_vote_per_screen(screens)
     return screens
+
+
+def one_vote_per_screen(screens: list[Screen]) -> None:
+    """A screen measured several times (a second viewport, a state reached by steps) must not vote several
+    times for its own values. Per path and colour scheme, the plain measurement at the widest viewport votes
+    in full; in every other snapshot of that screen only what is new votes: an element that is not there in
+    the earlier ones, or is styled differently. `sc.voters` is the list each analysis counts."""
+    groups = defaultdict(list)
+    for sc in screens:
+        groups[(sc.path, sc.scheme)].append(sc)
+    for same in groups.values():
+        # the plain page first: no filter, the widest viewport, then the shortest name (tasks before tasks-filtered)
+        same.sort(key=lambda sc: (bool(sc.data.get("filter")), -((sc.viewport or {}).get("width") or 0), len(sc.name), sc.name))
+        seen = set()
+        for n, sc in enumerate(same):
+            keys = [(e.get("sel"), json.dumps(sc.style(e), sort_keys=True)) for e in sc.elements]
+            sc.voters = [e for e, k in zip(sc.elements, keys) if k not in seen] if n else list(sc.elements)
+            sc.repeat_of = same[0].name if n else None
+            seen.update(keys)
 
 
 def load_scan(path: str | None) -> dict | None:
@@ -344,7 +380,7 @@ def analyze_colors(screens: list[Screen], scan, tokens: dict, threshold: float, 
         return t
 
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             st = sc.style(e)
             w, h = (e.get("r") or [0, 0, 0, 0])[2:4]
             if e.get("txt") or (e.get("t") in ("input", "textarea", "select") and e.get("type") not in INPUT_TYPES_SKIP):
@@ -511,7 +547,8 @@ def analyze_colors(screens: list[Screen], scan, tokens: dict, threshold: float, 
         m = re.match(r"^(.*)-(\d+)$", cl["name"])
         base = by_name.get(m.group(1)) if m else None
         cl["fold_into"] = None
-        if base is not None and base is not cl and C.compatible(base["parsed"], cl["parsed"]) and C.delta(base["parsed"], cl["parsed"]) <= (0.1 if cl["neutral"] else 0.07) and not C._is_anchor(cl["parsed"]):
+        if base is not None and base is not cl and C.compatible(base["parsed"], cl["parsed"]) and C.delta(base["parsed"], cl["parsed"]) <= (0.1 if cl["neutral"] else 0.07) and not C._is_anchor(cl["parsed"]) \
+                and is_grey(cl) == is_grey(base):  # a grey is never folded into a tint, however pale both are
             cl["fold_into"] = base
     decisions = []
     for idx, cl in enumerate(clusters, 1):
@@ -710,7 +747,7 @@ def analyze_typography(screens: list[Screen]) -> tuple[list[dict], dict]:
     styles: dict[tuple, dict] = {}
     text_total = 0
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             if not e.get("txt") and e.get("t") not in ("input", "textarea", "select"):
                 continue
             st = sc.style(e)
@@ -768,11 +805,18 @@ def analyze_typography(screens: list[Screen]) -> tuple[list[dict], dict]:
         combos = sorted(headings.get(level, {}).values(), key=lambda c: (-c["count"], c["size"] not in TW_SIZES, -c["size"]))
         if len(combos) > 1:
             hn += 1
-            top = combos[0]
+            # the size most screens use wins first, whatever weight and colour go with it on each: four screens
+            # at 24px in three weights outvote one screen at 30px. Then the commonest weight and colour at that size.
+            by_size = defaultdict(set)
+            for c in combos:
+                by_size[c["size"]] |= set(c["screens"])
+            size = max(by_size, key=lambda px_: (len(by_size[px_]), sum(c["count"] for c in combos if c["size"] == px_), px_ in TW_SIZES))
+            top = max((c for c in combos if c["size"] == size), key=lambda c: (len(c["screens"]), c["count"]))
+            combos = [top] + [c for c in combos if c is not top]
             others = "; ".join(f"{fmt_px(c['size'])}/{c['weight']} on {', '.join(sorted(c['screens']))}" for c in combos[1:])
             decisions.append({
                 "id": f"H{hn}", "area": "heading", "action": "merge", "title": f"{level} has {len(combos)} different looks",
-                "proposal": f"Use {fmt_px(top['size'])} / weight {top['weight']} / {top['color']} for every {level} ({top['count']}× on {', '.join(sorted(top['screens']))}). Others: {others}.",
+                "proposal": f"Use {fmt_px(top['size'])} / weight {top['weight']} / {top['color']} for every {level}: {fmt_px(top['size'])} is its size on {len(by_size[size])} of {len(set().union(*by_size.values()))} screens, this weight and colour the commonest with it ({top['count']}× on {', '.join(sorted(top['screens']))}). Others: {others}.",
                 "level": level, "survivor": {"size": top["size"], "weight": top["weight"], "color": top["color"], "letter_spacing": top["letter_spacing"]},
                 "members": [{"size": c["size"], "weight": c["weight"], "color": c["color"], "letter_spacing": c["letter_spacing"], "count": c["count"], "screens": sorted(c["screens"]), "samples": c["samples"]} for c in combos],
                 "approved": None, "note": "",
@@ -804,7 +848,7 @@ def analyze_typography(screens: list[Screen]) -> tuple[list[dict], dict]:
 def analyze_spacing(screens: list[Screen]) -> tuple[list[dict], dict]:
     values: dict[float, dict] = {}
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             st = sc.style(e)
             for prop in ("padding-top", "padding-right", "padding-bottom", "padding-left", "row-gap", "column-gap", "margin-top", "margin-bottom", "margin-left", "margin-right"):
                 v = px(st.get(prop))
@@ -841,7 +885,7 @@ def analyze_spacing(screens: list[Screen]) -> tuple[list[dict], dict]:
 def analyze_radius(screens: list[Screen]) -> tuple[list[dict], dict]:
     values: dict[str, dict] = {}
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             st = sc.style(e)
             r = st.get("border-radius")
             if not r:
@@ -911,7 +955,7 @@ def shadow_blur(s: str) -> float:
 def analyze_shadow(screens: list[Screen]) -> tuple[list[dict], dict]:
     values: dict[str, dict] = {}
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             st = sc.style(e)
             s = st.get("box-shadow")
             if not s or s == "none":
@@ -996,10 +1040,29 @@ def is_dialog(e: dict) -> bool:
     return e.get("role") in ("dialog", "alertdialog") or e.get("t") == "dialog"
 
 
-def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
+SELECTABLE_ROLES = ("tab", "option", "radio", "checkbox", "menuitemradio", "menuitemcheckbox")
+
+
+def selectable_index(scan: dict | None) -> list[frozenset]:
+    """Class sets of the elements the scan saw switching between two looks or carrying a pressed state."""
+    return [frozenset(x["classes"].split()) for x in (scan or {}).get("component_left_alone") or [] if x.get("kind") == "toggle"]
+
+
+def is_selectable(e: dict, index: list[frozenset]) -> bool:
+    """Something you select, not something you press: a filter chip, a tab, a segmented control."""
+    if e.get("tg") or e.get("role") in SELECTABLE_ROLES:
+        return True
+    toks = frozenset((e.get("cls") or "").split())
+    # the source writes the shared classes, and sometimes both states, in one class attribute: what is rendered
+    # either contains nearly all of what the scan read, or is contained in it
+    return len(toks) >= 3 and any(len(other) >= 3 and (len(toks & other) / len(other) >= 0.9 or len(toks & other) / len(toks) >= 0.9) for other in index)
+
+
+def collect_signatures(screens: list[Screen], kind: str, scan: dict | None = None) -> list[dict]:
     groups: dict[str, dict] = {}
+    selectable = selectable_index(scan)
     for sc in screens:
-        for e in sc.elements:
+        for e in sc.voters:
             st = sc.style(e)
             w, h = (e.get("r") or [0, 0, 0, 0])[2:4]
             tag = e.get("t")
@@ -1015,6 +1078,8 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
                     family = "switch"
                     sig = {k: v for k, v in sig.items() if k not in ("background-color", "color", "border-color")}
                     sig["width"] = f"{round(w)}px"
+                elif is_selectable(e, selectable):
+                    family = "selectable"
                 elif not label and w <= 48:
                     family = "icon"
                 elif not bgc or bgc[3] < 0.05:
@@ -1126,6 +1191,7 @@ def collect_cards(screens: list[Screen], scan: dict | None = None) -> tuple[list
             spans |= {key_of(sc, e) for e in sc.elements if (e.get("r") or [0, 0, 0, 0])[2] >= 0.9 * vw and sc.style(e).get("border-radius")}
     for sc in screens:
         inside: dict[int, str] = {}  # element -> the frame or decoration it sits in
+        voting = {id(e) for e in sc.voters}  # a repeat measurement of a screen counts only what is new in it
         for e in sc.elements:
             if e.get("p", -1) in inside:
                 inside[e["i"]] = inside[e["p"]]
@@ -1172,9 +1238,13 @@ def collect_cards(screens: list[Screen], scan: dict | None = None) -> tuple[list
             paint = paint or paint_classes((e.get("cls") or "").split())
             if src:
                 sample["source"] = src
+            if reason and reason in ("frame", "decorative"):
+                inside[e["i"]] = reason
+            if id(e) not in voting:
+                if not reason:
+                    kept_keys.add(key)
+                continue
             if reason:
-                if reason in ("frame", "decorative"):
-                    inside[e["i"]] = reason
                 left.setdefault(key, {"reason": reason, **sample, "screens": []})["screens"].append(sc.name)
                 continue
             kept_keys.add(key)
@@ -1204,7 +1274,9 @@ def collect_cards(screens: list[Screen], scan: dict | None = None) -> tuple[list
         g["paddings"] = dict(g["paddings"].most_common())
         g["radii"] = dict(g["radii"].most_common())
         # the look is called what the code calls it; without a source line, by what was measured
-        g["family"] = g.pop("written").most_common(1)[0][0] if g["written"] else describe_sig("card", sig)
+        # (with the shadow spelled out, so two different shadows are not one family)
+        own = g["signature"]
+        g["family"] = g.pop("written").most_common(1)[0][0] if g["written"] else describe_sig("card", own) + (f" {normalize_shadow(own['box-shadow'])}" if own.get("box-shadow") else "")
         g["sources"] = sorted(g["sources"])
         g["containers"] = sorted(g["containers"])
         out.append(g)
@@ -1219,7 +1291,7 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
     fams: dict[str, list[dict]] = defaultdict(list)
     for g in groups:
         fam = g["family"]
-        if kind == "button" and fam not in ("ghost", "switch", "icon"):
+        if kind == "button" and fam not in ("ghost", "switch", "icon", "selectable"):
             fam = color_names.get(fam, fam)
         if kind == "badge":
             # shape families: ignore colour, group every badge together
@@ -1231,7 +1303,7 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
         n += 1
         top = items[0]
         label = {"button": "button", "input": "input", "card": "card", "badge": "badge", "dialog": "dialog"}[kind]
-        fam_label = (fam if fam in ("switch", "icon") else f"{fam} {label}") if kind == "button" else f"{fam}" if kind == "input" else f"card `{fam}`" if kind == "card" else label
+        fam_label = (fam if fam in ("switch", "icon", "selectable") else f"{fam} {label}") if kind == "button" else f"{fam}" if kind == "input" else f"card `{fam}`" if kind == "card" else label
         if fam == "icon":
             fam_label = "icon button"
         pad_note = ""
@@ -1239,7 +1311,13 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
             for word, k in (("Padding", "paddings"), ("Radius", "radii")):
                 vals = sorted({p for g in items for p in g.get(k, {})})
                 pad_note += f" {word} is {vals[0]} on all of them." if len(vals) == 1 else f" {word} differs ({', '.join(vals[:5])}): it stays where each card is used." if vals else ""
-        if kind == "card" and len(items) > 1 and len({c for g in items for c in g.get("containers", [])}) == 1:
+        if fam == "selectable":
+            # chips, tabs and segmented controls: their looks are states of one thing, never variants to merge
+            action = "keep"
+            title = "selectable chips and tabs: left as they are"
+            states = "; ".join(f"{describe_sig(kind, g['signature'])}, {g['count']}×" for g in items[:4])
+            proposal = f"Not buttons: something you select, with a look per state ({states}). Left as they are and kept out of the button looks."
+        elif kind == "card" and len(items) > 1 and len({c for g in items for c in g.get("containers", [])}) == 1:
             # one container that changes with the viewport (a responsive radius or padding): nothing to merge
             action = "keep"
             title = f"{fam_label}: one container, measured at several sizes"
@@ -1476,7 +1554,7 @@ def library_decisions(scan: dict | None, comp_dec: list[dict], cards_left: list[
             if kind in have or kind not in LIB_NAMES:
                 continue
             fam = [d for d in ds if area != "input" or d["family"] == kind]
-            variants = [v for d in fam for v in d["variants"] if not (area == "button" and d["family"] == "switch")]
+            variants = [v for d in fam for v in d["variants"] if not (area == "button" and d["family"] in ("switch", "selectable"))]
             if not variants:
                 continue
             count = sum(v["count"] for v in variants)
@@ -1491,7 +1569,7 @@ def library_decisions(scan: dict | None, comp_dec: list[dict], cards_left: list[
     for i, c in enumerate(cands, 1):
         area = MEASURED_AREA.get(c["kind"])
         # an icon button is measured as the button family "icon"; Button is every other button family
-        measured = [d for d in measured_by_area.get(area, []) if (area != "input" or d["family"] == c["kind"]) and (area != "button" or (d["family"] == "icon") == (c["kind"] == "icon-button"))]
+        measured = [d for d in measured_by_area.get(area, []) if (area != "input" or d["family"] == c["kind"]) and (area != "button" or (d["family"] not in ("switch", "selectable") and (d["family"] == "icon") == (c["kind"] == "icon-button")))]
         looks = [dict(v, render=css) for d in measured for v, css in zip(d["variants"], d["render"])]
         top = max(looks, key=lambda v: (len(v["screens"]), v["count"]), default=None)
         name = c["name"]
@@ -1656,10 +1734,33 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
     colors = by_area["color"]
     by_id = {d["id"]: d for d in decisions}
 
-    def add(key, title, proposal, members, visual):
-        if not members and visual != "info":
+    def add(key, title, proposal, members, visual, question=False):
+        """question: nothing is proposed; the owner is asked whether what was found is on purpose."""
+        if not members and visual != "info" and not question:
             return
-        groups.append({"id": f"G{len(groups) + 1}", "key": key, "title": title, "proposal": proposal, "decisions": [m["id"] for m in members], "approved": None, "note": ""})
+        groups.append({"id": f"G{len(groups) + 1}", "key": key, "title": title, "proposal": proposal, "decisions": [m["id"] for m in members], "approved": None, "note": "", **({"question": True} if question else {})})
+
+    def same_job(items):
+        """Values of one hue that do the same job (two pale backgrounds, two text colours) at about the same
+        lightness, yet too far apart to count as one colour that drifted. Not a merge: something to ask about.
+        A full colour and its faded step differ a lot in lightness: that is a scale, and is not asked."""
+        final = [d for d in items if d["action"] != "fold"]
+        jobs = (("pale backgrounds", lambda d: d["role"] == "background" and d["L"] > 0.85), ("strong backgrounds", lambda d: d["role"] == "background" and d["L"] <= 0.85),
+                ("text colours", lambda d: d["role"] == "text"), ("border colours", lambda d: d["role"] == "border"))
+        out = []
+        for what, test in jobs:
+            run = []
+            for d in sorted((d for d in final if test(d)), key=lambda d: d["L"]) + [None]:
+                if d is not None and (not run or d["L"] - run[-1]["L"] <= 0.06):
+                    run.append(d)
+                    continue
+                if len(run) > 1:
+                    out.append((what, sorted(run, key=lambda x: -x["count"])))
+                run = [d] if d is not None else []
+        return out
+
+    def same_job_text(name, sets):
+        return f"{name} has " + "; ".join(f"{len(xs)} {what} (" + ", ".join(f"{d['survivor_hex']} {d['count']}×" for d in xs) + ")" for what, xs in sets)
 
     # greys
     neutral_ids = {cid for g in meta["colors"]["hue_groups"] for cid in g["clusters"]}
@@ -1694,7 +1795,11 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
                 add("accent", "One accent colour", f"The accent appears as {len(items)} values: {lst}. " + (pair_txt + ". " if pair_txt else "") + f"Keep one `primary` for buttons and links, one darker hover, one pale tint for selected and info backgrounds.", items, "swatches")
             else:
                 add("accent", "Accent", f"One accent, `{items[0]['name']}` {items[0]['survivor_hex']}, used consistently. Nothing to decide.", [], "info")
-        elif merges or near_pairs:
+        elif not (merges or near_pairs):
+            sets = same_job(items)
+            if sets:
+                add(f"hue-{g['name']}", f"{g['name'].capitalize()}: several values for one job", same_job_text(g["name"], sets) + ". They are too far apart to be one colour that drifted, so no change is proposed. Are they steps on purpose, or should each job have one value?", [d for _, xs in sets for d in xs], "swatches", question=True)
+        else:
             lst = "; ".join(f"{d['survivor_hex']} `{d['name']}`" for d in sorted(items, key=lambda d: d["L"]))
             add(f"hue-{g['name']}", f"One {g['name']} colour", f"{g['name']} is used as {len(items)} values ({lst}). " + (pair_txt + ". " if pair_txt else "") + "Keep one strong, one for text, one soft tint.", items, "swatches")
     status = [g for g in meta["colors"]["hue_groups"] if g["name"] != "primary"]
@@ -1740,8 +1845,12 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
 
     # shadows
     dsh = by_area["shadow"]
+    kept = [x for x in (meta.get("shadow") or {}).get("scale", []) if x.get("kept")]
+    remain = (f"{len(kept)} shadows remain in use: " + ", ".join(f"`{x['shadow']}` ({x['count']}×)" for x in kept) + ". No change is proposed for these. Are they steps of one scale on purpose, or should there be one?") if len(kept) > 1 else ""
     if dsh:
-        add("shadows", "One shadow", "; ".join(f"replace `{d['from_normalized']}` ({d['count']}×) with `{d['to_normalized']}`" for d in dsh) + ".", dsh, "shadows")
+        add("shadows", "Shadows" if remain else "One shadow", "; ".join(f"replace `{d['from_normalized']}` ({d['count']}×) with `{d['to_normalized']}`" for d in dsh) + "." + (" After that, " + remain[0].lower() + remain[1:] if remain else ""), dsh, "shadows")
+    elif remain:
+        add("shadows", "Shadows: several in use", remain, [], "shadows", question=True)
 
     # components
     for area, key, title in (("button", "buttons", "One look per button kind"), ("input", "inputs", "One input look"), ("card", "cards", "One look per card"), ("badge", "badges", "One badge shape"), ("dialog", "dialogs", "One dialog look")):
@@ -1778,12 +1887,11 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
     dec = {d["id"]: d for d in result["decisions"]}
     lines = [f"# Design catalog proposal: {title}", ""]
     lines.append(f"Measured {len(screens)} screens: {', '.join(s.name for s in screens)}.")
-    paths = Counter((s.path, (s.viewport or {}).get("width"), s.scheme) for s in screens)
-    again = sorted({p for (p, _, _), n in paths.items() if n > 1})
-    widths = sorted({w for _, w, _ in paths if w})
-    if again or len(widths) > 1:
-        lines.append("Counts are per snapshot, not per screen: " + "; ".join(b for b in (f"{', '.join(again)} measured more than once at the same size (a state reached by steps repeats the whole page unless its snapshot has a filter)" if again else "", f"{len(widths)} viewport widths ({', '.join(str(w) for w in widths)})" if len(widths) > 1 else "") if b) + ". A value seen on one screen can look like the most used; check before recommending a survivor.")
-    asks = [g for g in groups if g["decisions"]]
+    repeats = [s for s in screens if s.repeat_of]
+    if repeats:
+        pages = len(screens) - len(repeats)
+        lines.append(f"That is {pages} screen{'s' if pages != 1 else ''}; {len(repeats)} of the snapshots measure one of them again (another viewport, or a state reached by steps). Each screen votes once: in a repeat, only what is new or styled differently is counted ({', '.join(f'{s.name}: {len(s.voters)} of {len(s.elements)} elements' for s in repeats[:6])}{', …' if len(repeats) > 6 else ''}).")
+    asks = [g for g in groups if g["decisions"] or g.get("question")]
     cm = result["meta"]["colors"].get("contrast")
     if cm and cm["checked"]:
         sk = cm["skipped"]
@@ -1794,7 +1902,7 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
     lines.append("## Decisions")
     lines.append("")
     for g in groups:
-        tag = "" if g["decisions"] else " (nothing to decide)"
+        tag = " (a question; no change proposed)" if g.get("question") else "" if g["decisions"] else " (nothing to decide)"
         lines.append(f"- **{g['id']} {g['title']}**{tag}: {g['proposal']}")
     lines.append("")
     lines.append("## Details")
@@ -1959,7 +2067,7 @@ def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: 
     comp_dec = []
     cards, cards_left = collect_cards(screens, scan)
     for kind, prefix in (("button", "B"), ("input", "I"), ("card", "K"), ("badge", "P"), ("dialog", "M")):
-        comp_dec.extend(family_decisions(kind, prefix, cards if kind == "card" else collect_signatures(screens, kind), color_names))
+        comp_dec.extend(family_decisions(kind, prefix, cards if kind == "card" else collect_signatures(screens, kind, scan), color_names))
     lib_dec, lib_meta = library_decisions(scan, comp_dec, cards_left)
     decisions = color_dec + type_dec + sp_dec + r_dec + sh_dec + comp_dec + lib_dec
     meta = {"colors": color_meta, "typography": type_meta, "spacing": sp_meta, "radius": r_meta, "shadow": sh_meta, "library": lib_meta}
@@ -2012,7 +2120,7 @@ def main(argv=None) -> int:
     if args.print:
         with open(os.path.join(out, "summary.md"), encoding="utf-8") as fh:
             print(fh.read())
-    asks = [g for g in result["groups"] if g["decisions"]]
+    asks = [g for g in result["groups"] if g["decisions"] or g.get("question")]
     print(f"{len(result['screens'])} screens, {len(asks)} decisions ({len(result['decisions'])} details) -> {out}/summary.md, proposals.json" + (", report.html" if args.html else "") + (f", drift.md ({result['drift']['total']} values)" if args.allowed else ""), file=sys.stderr)
     return 0
 

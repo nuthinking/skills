@@ -460,6 +460,19 @@ def _is_anchor(c: Color) -> bool:
     return all(x >= 0.999 for x in c[:3]) or all(x <= 0.001 for x in c[:3])
 
 
+GREY_FAMILIES = ("gray", "zinc", "slate", "neutral", "stone", "mauve", "mist", "olive", "taupe")
+
+
+def grey_like(c: Color) -> bool:
+    """A grey, even a cool or warm one. Chroma alone cannot tell: slate-200 has as much as red-50. So a value
+    that is exactly a Tailwind palette entry is what its palette says; anything else is a grey when it has
+    next to no chroma."""
+    hit = next(iter(nearest_tailwind(c, 0.002)), None)
+    if hit:
+        return hit["name"].split("-")[0] in GREY_FAMILIES
+    return to_oklch(c)[1] < 0.010
+
+
 def compatible(c1: Color, c2: Color) -> bool:
     """False when two colours should never be treated as one even if close in OKLab:
     a tint next to a grey (chroma differs), or two clearly coloured values of different hue."""
@@ -469,6 +482,8 @@ def compatible(c1: Color, c2: Color) -> bool:
     light = max(la, lb) > 0.7
     if light and abs(ca - cb) > 0.018 and max(ca, cb) > 0.025:
         return False  # a tint next to a grey
+    if min(la, lb) > 0.85 and grey_like(c1) != grey_like(c2):
+        return False  # a pale grey next to a pale tint: close in value, different in kind (slate-100, indigo-50)
     if min(ca, cb) > 0.03 and hue_diff > 30:
         return False  # two colours of different hue
     if light and min(ca, cb) > 0.012 and hue_diff > 40:

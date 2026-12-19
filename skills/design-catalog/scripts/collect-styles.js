@@ -19,7 +19,8 @@
 //   rootVars:{ "--name": "value" }, fonts:[family...], styles:[{prop:value...}], elements:[{...}] }
 // element: { i, p (parent index or -1), t (tag), sel (selector path), r:[x,y,w,h], txt (own text, trimmed, max 60),
 //            role, dc (data-component), rc:[react component chain, nearest first], cls (class attribute, max 300), s (index into styles),
-//            pos ("fixed" | "sticky" | "absolute", when not in the flow), ah (true inside aria-hidden="true") }
+//            pos ("fixed" | "sticky" | "absolute", when not in the flow), ah (true inside aria-hidden="true"),
+//            tg (true when it carries aria-pressed, aria-selected or aria-checked: something selectable) }
 
 (async () => {
   const opts = Object.assign({ filter: null, label: null, endpoint: "http://127.0.0.1:4848", motion: "freeze" }, window.__dc || {});
@@ -198,6 +199,7 @@
     // where it sits and whether it is decoration: kept beside the styles, so comparing two snapshots ignores them
     const pos = cs.position; if (pos === "fixed" || pos === "sticky" || pos === "absolute") entry.pos = pos;
     if (el.closest('[aria-hidden="true"]')) entry.ah = true;
+    if (el.hasAttribute("aria-pressed") || el.hasAttribute("aria-selected") || el.hasAttribute("aria-checked")) entry.tg = true;
     indexOf.set(el, entry.i);
     elements.push(entry);
   }
