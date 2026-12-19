@@ -730,7 +730,10 @@ def variant_of(name: str, base_visual: frozenset | None = None, visual: frozense
     return "part", word
 
 
-def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
+NOT_TEXT_INPUTS = re.compile(r"\btype\s*=\s*\{?[\"'](?:checkbox|radio|range|file|color|hidden|submit|button|image|reset)[\"']")
+
+
+def kind_from_markup(tag: str | None, toks: frozenset, attrs: str = "") -> str | None:
     """Guess which primitive a class string styles, from its tag and utilities. None for layout."""
     if not tag:
         return None
@@ -743,10 +746,12 @@ def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
         # a styled control, not an invisible one laid over something else (a colour or file picker)
         if bases & {"opacity-0", "sr-only", "hidden", "invisible"} or not (has("border", "bg", "rounded") or has("px", "py", "p")):
             return None
+        if low == "input" and NOT_TEXT_INPUTS.search(attrs):
+            return None  # a checkbox, radio or slider is not a text field that bypasses the field component
         return low
     if low == "button" and padded and (has("rounded") or has("bg") or has("border")):
         # an icon-only button is its own primitive: nothing about it copies the labelled Button
-        return "icon-button" if icon_only(toks) else "button"
+        return "icon-button" if icon_only(toks, attrs) else "button"
     if (low == "a" or tag.endswith("Link")) and padded and boxed:
         return "button"
     if low == "span" and has("rounded") and has("bg") and has("px") and (has("text-xs") or "text-xs" in bases or "text-sm" in bases):
@@ -833,6 +838,24 @@ def scale_number(value: str) -> float | None:
     return float(value) if re.fullmatch(r"\d*\.?\d+", value) else None
 
 
+def component_paints(text: str, name: str) -> bool:
+    """Whether the component called name, defined in text, draws a box itself: a fill, border or ring among
+    the classes it writes. shadcn's FormControl (a Slot) and FormItem (spacing only) do not, so an input
+    inside them is not excused by them."""
+    m = re.search(r"\b(?:function|const|let)\s+" + re.escape(name) + r"\b", text)
+    body = text
+    if m:
+        nxt = re.search(r"\n(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|const|let)\s+[A-Z]", text[m.end():])
+        body = text[m.start():m.end() + nxt.start()] if nxt else text[m.start():]
+    for lit, _ in extract_strings(body):
+        for c in resting(lit.split()):
+            if c["prefix"] == "bg" and c["category"] == "color" and c["value"] not in ("transparent", "none", "inherit"):
+                return True
+            if c["prefix"] in ("border", "ring") and c["value"] not in ("0", "none", "transparent"):
+                return True
+    return False
+
+
 def bare_input(toks) -> bool:
     """An input that draws no box of its own: transparent or no fill, no border, ring, shadow or radius. The box
     belongs to whatever wraps it (a prefix + input group)."""
@@ -846,8 +869,13 @@ def bare_input(toks) -> bool:
     return True
 
 
-def icon_only(toks) -> bool:
-    """A square, fixed-size button with no horizontal padding: it holds an icon or one character, not a label."""
+def icon_only(toks, attrs: str = "") -> bool:
+    """A button that holds an icon or one character, not a label: a square of fixed size with no horizontal
+    padding, or one named by `aria-label` with the same small padding on every side (`p-1.5`)."""
+    cs = resting(toks)
+    pads = {c["prefix"]: c["value"] for c in cs if c["category"] == "spacing" and re.fullmatch(r"p[xytrblse]?", c["prefix"]) and not c["variants"]}
+    if "aria-label" in attrs and set(pads) == {"p"} and (scale_number(pads["p"]) or 99) <= 3:
+        return True
     size = {}
     for c in resting(toks):
         if c["category"] == "sizing" and c["prefix"] in ("size", "w", "h") and scale_number(c["value"]) is not None and not c["variants"]:
@@ -856,6 +884,23 @@ def icon_only(toks) -> bool:
             return False
     side = size.get("size") or (size.get("w") if size.get("w") == size.get("h") else None)
     return side is not None and (scale_number(side) or 99) <= 16
+
+
+def paint_classes(toks) -> str:
+    """The classes that paint an element, as written, in a fixed order (fill, border, shadow) so two
+    spellings of one look group together: `bg-panel`, `border border-line`, `bg-bg shadow-raised`."""
+    paint = []
+    for part in ("bg", "border", "shadow"):
+        for t in toks:
+            c = classify_token(t)
+            if not c or c["variants"] or t in paint:
+                continue
+            is_fill = c["prefix"] == "bg" and c["category"] == "color" and c["value"] not in ("transparent", "none", "inherit")
+            is_border = c["prefix"] in ("border", "ring") and c["value"] not in ("0", "transparent", "none")
+            is_shadow = c["prefix"] == "shadow" and c["value"] not in ("none", "0")
+            if (part == "bg" and is_fill) or (part == "border" and is_border) or (part == "shadow" and is_shadow):
+                paint.append(t)
+    return " ".join(paint)
 
 
 def container_look(tag: str | None, toks, attrs: str = "") -> dict | None:
@@ -889,19 +934,7 @@ def container_look(tag: str | None, toks, attrs: str = "") -> dict | None:
         out = "frame"
     elif pad_max < 3 or any(h is not None and h <= 16 for h in fixed_h):
         out = "row"
-    # the classes that paint it, in a fixed order (fill, border, shadow) so two spellings of one look group together
-    paint = []
-    for part in ("bg", "border", "shadow"):
-        for t in toks:
-            c = classify_token(t)
-            if not c or c["variants"] or t in paint:
-                continue
-            is_fill = c["prefix"] == "bg" and c["category"] == "color" and c["value"] not in ("transparent", "none", "inherit")
-            is_border = c["prefix"] in ("border", "ring") and c["value"] not in ("0", "transparent", "none")
-            is_shadow = c["prefix"] == "shadow" and c["value"] not in ("none", "0")
-            if (part == "bg" and is_fill) or (part == "border" and is_border) or (part == "shadow" and is_shadow):
-                paint.append(t)
-    return {"paint": " ".join(paint), "left_out": out, "padding": " ".join(pads), "radius": " ".join(f"rounded-{r}" if r != "DEFAULT" else "rounded" for r in dict.fromkeys(radii))}
+    return {"paint": paint_classes(toks), "left_out": out, "padding": " ".join(pads), "radius": " ".join(f"rounded-{r}" if r != "DEFAULT" else "rounded" for r in dict.fromkeys(radii))}
 
 
 API_PROPERTIES = (
@@ -957,9 +990,9 @@ def api_line(api: dict) -> str:
 
 
 def styled_element(tag: str | None, toks, vis: frozenset) -> bool:
-    """A plain HTML element with a look of its own: enough classes to be worth sharing, and at least three of
-    them about paint or type rather than layout. What it is does not matter; only that it is styled."""
-    if not tag or not tag[0].islower() or tag.lower() in ("html", "body", "main", "svg", "path", "img", "video", "canvas", "iframe") or len(vis) < 5:
+    """A plain HTML element with a look of its own: at least three classes about paint or type rather than
+    layout (a form label is `text-sm font-medium text-zinc-700`). What it is does not matter; only that it is styled."""
+    if not tag or not tag[0].islower() or tag.lower() in ("html", "body", "main", "svg", "path", "img", "video", "canvas", "iframe") or len(vis) < 3:
         return False
     look = [c for c in resting(toks) if c["category"] in ("color", "radius", "border", "ring", "shadow", "font_size", "font_weight", "font_family", "tracking")]
     return len(look) >= 3
@@ -1106,9 +1139,12 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
         """A file of the shared UI library: it implements primitives, it does not rebuild them."""
         return path in existing_files or "/ui/" in "/" + path
 
-    # components that wrap an input and draw its box: named like one, or exported next to the canonical input
+    # components that wrap an input and draw its box: named like one, or exported next to the canonical input,
+    # and painting a fill, border or ring themselves. The name alone is not enough: FormControl draws nothing.
     input_file = existing_by_kind.get("input", {}).get("file")
-    group_names = {c["name"] for c in components if INPUT_GROUP_RE.match(c["name"]) or (c["file"] == input_file and c["name"] not in EXISTING_NAMES["input"] and c["kind"] not in ("form", "textarea", "select"))}
+    group_names = {c["name"] for c in components
+                   if (INPUT_GROUP_RE.match(c["name"]) or (c["file"] == input_file and c["name"] not in EXISTING_NAMES["input"] and c["kind"] not in ("form", "textarea", "select")))
+                   and component_paints(code.get(c["file"], ""), c["name"])}
     left_alone = []
 
     # pass 1: uses of each component class on screens, and the elements they sit on. A library file using the
@@ -1167,7 +1203,7 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
                 extra = sorted(vis - c["visual"])
                 copies.append({"of": c["class"], "kind": c["kind"], "file": path, "line": line, "tag": tag, "classes": s[:200], "extra": extra, "missing": sorted(c["visual"] - vis), "colors": [t for t in extra if (classify_token(t) or {}).get("category") == "color"]})
                 continue
-            kind = kind_from_markup(tag, frozenset(toks))
+            kind = kind_from_markup(tag, frozenset(toks), open_tag(text, off))
             if kind in ("input", "textarea", "select"):
                 # an input inside a group component, or one that draws no box itself, is meant to be bare
                 group = enclosing_component(text, off, group_names)

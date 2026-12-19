@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -460,6 +461,22 @@ class LibraryTests(unittest.TestCase):
         inp = next(c for c in r["component_candidates"] if c["kind"] == "input")
         # the candidate carries the app's own name for it, not the scan's word
         self.assertEqual((inp["name"], inp["action"], inp["uses"], inp["working_name"]), ("Field", "adopt", 2, False))
+        # a wrapper named like a group that draws no box (shadcn's FormControl is a Slot, FormItem only spaces)
+        # excuses nothing: a styled input inside it still bypasses the field component
+        write(os.path.join(self.tmp, "src/components/ui/form.tsx"), 'import { Slot } from "radix-ui";\nexport function FormItem({ className, ...p }: any) { return <div className={cn("space-y-2", className)} {...p} />; }\n'
+              'export function FormControl(p: any) { return <Slot.Root aria-invalid={!!p.error} {...p} />; }\n')
+        for f in ("E", "F"):
+            write(os.path.join(self.tmp, f"src/components/{f}.tsx"), f'export function {f}() {{ return <FormItem><FormControl>{styled}</FormControl></FormItem>; }}\n')
+        r = scan_source.scan(self.tmp)
+        self.assertEqual(next(c for c in r["component_candidates"] if c["kind"] == "input")["uses"], 4)
+        self.assertEqual({x["inside"] for x in r["component_left_alone"]}, {"FieldGroup", None})
+        # a checkbox or radio written with classes is not a text field that bypasses the field component
+        check = '<input\n  type="checkbox"\n  className="size-4 rounded border border-zinc-300 bg-white px-1"\n/>'
+        for f in ("G", "H"):
+            write(os.path.join(self.tmp, f"src/components/{f}.tsx"), f'export function {f}() {{ return <label>{check}</label>; }}\n')
+        self.assertEqual(next(c for c in scan_source.scan(self.tmp)["component_candidates"] if c["kind"] == "input")["uses"], 4)
+        self.assertTrue(scan_source.component_paints(self.FIELD, "FieldGroup"))
+        self.assertFalse(scan_source.component_paints('export function FormControl(p) { return <Slot {...p} />; }\nexport function Box() { return <div className="border bg-white" />; }\n', "FormControl"))
         self.assertTrue(scan_source.bare_input("min-w-0 flex-1 bg-transparent py-3 focus:ring-2".split()))
         self.assertFalse(scan_source.bare_input("flex-1 bg-transparent py-3 border-b border-line".split()))
 
@@ -495,6 +512,10 @@ class LibraryTests(unittest.TestCase):
         ib = next(c for c in scan_source.scan(self.tmp)["component_candidates"] if c["name"] == "IconButton")
         self.assertEqual((ib["action"], ib["existing"]["file"]), ("adopt", "src/components/ui/Button.tsx"))
         self.assertIn('Button already has size "icon"', ib["evidence"])
+        # named by aria-label with the same small padding all round, no size classes: still an icon button
+        self.assertTrue(scan_source.icon_only("rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100".split(), '<button aria-label="Project menu" className="'))
+        self.assertFalse(scan_source.icon_only("rounded-md p-1.5 text-zinc-400".split(), '<button className="'))
+        self.assertFalse(scan_source.icon_only("rounded-md px-4 py-2 bg-text".split(), '<button aria-label="Save" className="'))
         for cls, expected in (("grid size-10 place-items-center rounded-full bg-panel", True), ("h-10 w-10 rounded-md border", True), ("size-10 px-4 rounded-full bg-panel", False),
                               ("h-10 px-6 rounded-full bg-text", False), ("h-10 w-full rounded-full bg-text", False), ("size-40 rounded-xl bg-panel", False)):
             self.assertEqual(scan_source.icon_only(cls.split()), expected, cls)
@@ -624,6 +645,33 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("  - `border border-line`: border 1px #dddcd6; padding 28px; radius 24px; at src/components/Match.tsx:4, src/components/Share.tsx:3", summary)
         self.assertIn("  - From the code, the same in every use: radius `rounded-card`; fill varies", summary)
         self.assertIn("  - left out, fixed or sticky: a bar or overlay, not a card: src/components/Editor.tsx:3", summary)
+        self.assertIn("Counts are per snapshot, not per screen: /match measured", summary.replace("2 viewport widths", "/match measured"))
+        self.assertIn("The containers written in those looks would move onto it, one screen at a time; the left-out ones would not.", u["proposal"])
+        # a container with no source line the scan knows is still called by the classes it is written with
+        with open(os.path.join(snaps, "home__1280.json")) as fh:
+            home = json.load(fh)
+        for e in home["elements"]:
+            if e.get("cls") == "rounded-card bg-bg p-6 shadow-raised hover:shadow-float":
+                e["cls"] = "rounded-xl bg-white p-6 shadow-md"  # as if it lived in a library component
+        grid = [dict(e) for e in home["elements"] if e.get("cls") == "rounded-xl bg-white p-6 shadow-md"]
+        for n, e in enumerate(grid * 2):  # and drawn three times on the screen, like a card in a grid
+            home["elements"].append(dict(e, i=len(home["elements"]), sel=f"body > div.grid > div:nth-of-type({n + 1})", p=0))
+        with open(os.path.join(snaps, "home__1280.json"), "w") as fh:
+            json.dump(home, fh)
+        # answers recorded in proposals.json survive a re-run as a dated copy, and the run says so
+        with open(os.path.join(out, "proposals.json")) as fh:
+            answered = json.load(fh)
+        answered["groups"][0]["approved"] = True
+        with open(os.path.join(out, "proposals.json"), "w") as fh:
+            json.dump(answered, fh)
+        result = analyze.analyze(snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=False)
+        kept = [f for f in os.listdir(out) if re.fullmatch(r"proposals\.\d{8}-\d{6}\.json", f)]
+        self.assertEqual(len(kept), 1)
+        with open(os.path.join(out, kept[0])) as fh:
+            self.assertTrue(json.load(fh)["groups"][0]["approved"])
+        u = next(d for d in result["decisions"] if d["area"] == "component" and d["name"] == "Card")
+        self.assertIn("bg-white shadow-md", [t["look"] for t in u["looks"]])  # written once, drawn three times: a look in use
+        self.assertEqual([x.get("source") for x in u["left_out"] if x["reason"] == "one-off"], ["src/components/Share.tsx:4"])  # only the look no screen showed
         # one container that looks different on a phone is responsive design, not two variants of a card
         with open(os.path.join(snaps, "match__390.json")) as fh:
             phone = json.load(fh)
@@ -640,13 +688,15 @@ class LibraryTests(unittest.TestCase):
         # not a button, field, card or badge: the scan has no word for it and does not need one
         heading = '<h2 className="text-balance text-4xl font-semibold leading-[1.06] tracking-[-0.03em] sm:text-5xl">Title</h2>'
         link = '<a href="/x" className="text-sm font-medium text-dim underline decoration-line hover:text-text">More</a>'
-        files = {"src/app/page.tsx": f'export default function A() {{ return <main>{heading}{heading}<div className="flex items-center justify-between gap-4">x</div></main>; }}\n',
-                 "src/app/b/page.tsx": f'export default function B() {{ return <main>{heading.replace("Title", "Other")}{link}<div className="flex items-center justify-between gap-4">y</div></main>; }}\n',
+        label = '<label className="mb-1.5 block text-sm font-medium text-zinc-700">Name</label>'  # three look classes are enough
+        files = {"src/app/page.tsx": f'export default function A() {{ return <main>{heading}{heading}{label}{label}<div className="flex items-center justify-between gap-4">x</div></main>; }}\n',
+                 "src/app/b/page.tsx": f'export default function B() {{ return <main>{heading.replace("Title", "Other")}{link}{label}{label}<div className="flex items-center justify-between gap-4">y</div></main>; }}\n',
                  "src/app/c/page.tsx": f'export default function C() {{ return <main>{link}<div className="flex items-center justify-between gap-4">z</div></main>; }}\n'}
         r = self.small_project(self.REACT, files)
         cands = r["component_candidates"]
-        self.assertEqual([(c["name"], c["kind"], c["uses"], len(c["files"])) for c in cands], [("Repeated <h2>", "repeated", 3, 2)])  # the link is only written twice; layout rows are not a look
-        c = cands[0]
+        self.assertEqual([(c["name"], c["kind"], c["uses"], len(c["files"])) for c in cands], [("Repeated <label>", "repeated", 4, 2), ("Repeated <h2>", "repeated", 3, 2)])  # the link is only written twice; layout rows are not a look
+        self.assertEqual(cands[0]["sources"][0]["api"]["constant"], {"text colour": "text-zinc-700", "type": "font-medium text-sm"})
+        c = cands[1]
         self.assertTrue(c["working_name"])
         self.assertIn("the same <h2> written out 3 times in 2 files", c["evidence"])
         self.assertIn("the code has no name for it", c["evidence"])
@@ -655,6 +705,7 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("observations to put to the owner, not components to build", md)
         self.assertIn('"Repeated <h2>" is a working label, not a name to impose', md)
         dec, _ = analyze.library_decisions(r, [])
+        dec = [d for d in dec if d["name"] == "Repeated <h2>"]
         self.assertEqual(dec[0]["target"], "src/components/ui/")  # no file name is suggested for something the code has not named
         self.assertIn("What it is, what it is called and what props it takes are theirs to say", dec[0]["proposal"])
         self.assertIn("Leaving them as written is a valid answer.", dec[0]["proposal"])
@@ -884,6 +935,9 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertNotIn("F9", text)
         self.assertNotIn("B9", text)
         self.assertNotIn("A9", text)
+        # a contrast failure the analysis could not fix is not a malformed hand-added decision: say what it is
+        nofix = compare.Mapping({"decisions": [{"id": "A3", "area": "contrast", "from": "#ffffff", "to": None, "fails": [], "worst_ratio": 1.2, "approved": True}]}, False)
+        self.assertIn("A3 skipped: the analysis found no single fix", nofix.warnings[0])
         for junk in (None, [], {"decisions": None, "groups": None}, {"decisions": [{"id": "Z", "area": None, "approved": True, "members": None, "variants": None}]}):
             compare.Mapping(junk, True)  # never raises
         # the CLI reports them and still gives a verdict; an unreadable approval approves nothing
@@ -953,7 +1007,7 @@ class AnalyzeCompareTests(unittest.TestCase):
     def test_steps_file_is_checked_before_any_browser(self):
         good = {"screens": [
             {"name": "signed-in", "steps": [{"setCookie": {"name": "dev_user", "value": "maya"}}, {"goto": "/edit"}, {"wait": "main"}, {"snapshot": "edit"}]},
-            {"name": "delete-dialog", "viewport": ["1280x800", "390x844"], "steps": [{"goto": "/settings"}, {"click": {"text": "Delete my shape"}}, {"wait": "[role=dialog]"}, {"snapshot": {"label": "settings-delete", "filter": "dialog", "fullPage": False}}, {"press": "Escape"}]},
+            {"name": "delete-dialog", "viewport": ["1280x800", "390x844"], "steps": [{"goto": "/settings"}, {"click": {"text": "Delete my shape", "nth": 2}}, {"wait": "[role=dialog]"}, {"snapshot": {"label": "settings-delete", "filter": "dialog", "fullPage": False}}, {"press": "Escape"}]},
             {"name": "step-2", "viewport": "390x844", "steps": [{"goto": "/create"}, {"type": {"selector": "input[name=name]", "text": "Maya"}}, {"click": "button[type=submit]"}, {"hover": {"text": "Skip"}}, {"wait": 300}, {"snapshot": "create-step-2"}]},
         ]}
         path = os.path.join(self.tmp, "screens.json")
@@ -963,11 +1017,15 @@ class AnalyzeCompareTests(unittest.TestCase):
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("delete-dialog at 1280x800, 390x844", r.stdout)
-        self.assertIn('2. click {"text":"Delete my shape"}', r.stdout)
+        self.assertIn('2. click {"text":"Delete my shape","nth":2}', r.stdout)
         self.assertIn("3 screens, 3 snapshots per viewport: the file is valid", r.stdout)
+        r = subprocess.run(["node", os.path.join(HERE, "snapshot.mjs"), "--help"], capture_output=True, text=True, cwd=self.tmp)
+        self.assertEqual(r.returncode, 0)
+        for flag in ("--steps <file>", "--driver <dir>", "--keep-motion", '"keepFocus": true'):
+            self.assertIn(flag, r.stdout)
         bad = {"screens": [
             {"name": "a", "steps": [{"click": "button"}, {"goto": "/"}, {"tap": "x"}, {"snapshot": "same"}, {"snapshot": "same"}]},
-            {"name": "b", "viewport": "wide", "steps": [{"goto": "/"}, {"type": {"selector": "input"}}, {"wait": None}, {"click": {}}, {"goto": "/x", "snapshot": "two"}]},
+            {"name": "b", "viewport": "wide", "steps": [{"goto": "/"}, {"type": {"selector": "input"}}, {"wait": None}, {"click": {}}, {"goto": "/x", "snapshot": "two"}, {"click": {"text": "Save", "nth": 0}}]},
             {"name": "c", "steps": []},
         ]}
         with open(path, "w") as fh:
@@ -975,11 +1033,18 @@ class AnalyzeCompareTests(unittest.TestCase):
         r = run()
         self.assertEqual(r.returncode, 1)
         for msg in ('screen 1 (a), step 1: "click" before any "goto"', "screen 1 (a), step 3: needs exactly one of", 'the label "same" is used twice', 'screen 2 (b): "viewport" must be "WxH"',
-                    '"type" takes { "selector"', '"wait" takes milliseconds or a CSS selector', '"click" takes a CSS selector or { "text"', "screen 2 (b), step 5: needs exactly one of", 'screen 2 (b): has no "snapshot" step', 'screen 3 (c): needs "steps"'):
+                    '"type" takes { "selector"', '"wait" takes milliseconds or a CSS selector', '"click" takes a CSS selector or { "text"', "screen 2 (b), step 5: needs exactly one of", 'screen 2 (b), step 6: "nth" must be a whole number from 1', 'screen 2 (b): has no "snapshot" step', 'screen 3 (c): needs "steps"'):
             self.assertIn(msg, r.stderr)
         with open(path, "w") as fh:
             fh.write("{ not json")
         self.assertEqual(run().returncode, 1)
+
+    def test_small_wording_and_spec_limits(self):
+        self.assertEqual([analyze.plural(2, w) for w in ("overlay", "frame", "one-off", "entry", "box")], ["2 overlays", "2 frames", "2 one-offs", "2 entries", "2 boxes"])
+        with open(os.path.join(HERE, "..", "SKILL.md"), encoding="utf-8") as fh:
+            front = fh.read().split("---")[1]
+        description = next(line for line in front.splitlines() if line.startswith("description: "))[len("description: "):]
+        self.assertLessEqual(len(description), 1024)  # the Agent Skills spec's limit for a description
 
     def test_scripts_run_from_anywhere(self):
         env = dict(os.environ)

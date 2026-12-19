@@ -36,7 +36,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dc_colors as C  # noqa: E402
-from scan_source import api_line  # noqa: E402
+from scan_source import api_line, paint_classes  # noqa: E402
 
 try:
     from tailwind_palette import V3, V4, V4_THEME_VARS
@@ -1167,6 +1167,9 @@ def collect_cards(screens: list[Screen], scan: dict | None = None) -> tuple[list
             sample = sample_of(sc, e)
             sample["size"] = f"{round(w)}×{round(h)}"
             src, paint = source_of(e.get("cls", ""), index)
+            # no source line found (the container lives in a component the scan treats as library): the
+            # element's own classes still say what the code writes for it
+            paint = paint or paint_classes((e.get("cls") or "").split())
             if src:
                 sample["source"] = src
             if reason:
@@ -1383,7 +1386,7 @@ def short_evidence(c: dict) -> str:
 
 
 def plural(n: int, word: str) -> str:
-    return f"{n} {word}" if n == 1 else f"{n} {word[:-1]}ies" if word.endswith("y") else f"{n} {word}es" if word.endswith("x") else f"{n} {word}s"
+    return f"{n} {word}" if n == 1 else f"{n} {word[:-1]}ies" if re.search(r"[^aeiou]y$", word) else f"{n} {word}es" if word.endswith("x") else f"{n} {word}s"
 
 
 def card_question(c: dict, measured: list[dict], left: list[dict], target: str, has_variants: list[str] | None = None) -> dict:
@@ -1426,7 +1429,8 @@ def card_question(c: dict, measured: list[dict], left: list[dict], target: str, 
         for k in ("screens", "paddings", "radii"):
             t[k] = sorted(t[k])
         t["sources"], t["samples"] = sorted(t["sources"])[:12], t["samples"][:4]
-        if distinct < 2:
+        # written once but drawn several times on a screen (a project card in a grid) is a look in use, not a one-off
+        if distinct < 2 and t["count"] <= len(t["screens"]):
             # one container, however often it was measured: not a shared look, a one-off that keeps its classes
             out_left.append({"reason": "one-off", **(t["samples"][0] if t["samples"] else {"classes": t["look"]}), **({"source": t["sources"][0]} if t["sources"] else {})})
         else:
@@ -1521,7 +1525,7 @@ def library_decisions(scan: dict | None, comp_dec: list[dict], cards_left: list[
             # several looks are not drift to merge into one: the code writes them, and some containers are not cards
             comp = next((x for x in (scan or {}).get("components", []) if c.get("existing") and x["file"] == c["existing"].get("file") and x["name"] == c["existing"].get("name")), None)
             extra = card_question(c, measured, cards_left or [], target, (comp or {}).get("variants") or None)
-            proposal = extra.pop("proposal") + (f" Move the {c['uses']} uses onto it, one screen at a time." if extra["looks"] else "")
+            proposal = extra.pop("proposal") + (" The containers written in those looks would move onto it, one screen at a time; the left-out ones would not." if extra["looks"] else "")
         api = next((x["api"] for x in c.get("sources", []) if x.get("type") == "inline" and x.get("api")), None)
         if api:
             extra["api"] = api
@@ -1774,6 +1778,11 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
     dec = {d["id"]: d for d in result["decisions"]}
     lines = [f"# Design catalog proposal: {title}", ""]
     lines.append(f"Measured {len(screens)} screens: {', '.join(s.name for s in screens)}.")
+    paths = Counter((s.path, (s.viewport or {}).get("width"), s.scheme) for s in screens)
+    again = sorted({p for (p, _, _), n in paths.items() if n > 1})
+    widths = sorted({w for _, w, _ in paths if w})
+    if again or len(widths) > 1:
+        lines.append("Counts are per snapshot, not per screen: " + "; ".join(b for b in (f"{', '.join(again)} measured more than once at the same size (a state reached by steps repeats the whole page unless its snapshot has a filter)" if again else "", f"{len(widths)} viewport widths ({', '.join(str(w) for w in widths)})" if len(widths) > 1 else "") if b) + ". A value seen on one screen can look like the most used; check before recommending a survivor.")
     asks = [g for g in groups if g["decisions"]]
     cm = result["meta"]["colors"].get("contrast")
     if cm and cm["checked"]:
@@ -1907,6 +1916,24 @@ def build_visual(title: str, result: dict) -> str:
 
 # ------------------------------------------------------------------ main
 
+def keep_answers(path: str) -> str | None:
+    """Before proposals.json is rewritten: if the one on disk holds answers, notes or decisions added by hand,
+    keep it beside the new one and say so. IDs are renumbered by every analysis, so answers are not carried
+    over; they are kept so they can be copied back by hand."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    items = [x for x in (old.get("decisions") or []) + (old.get("groups") or []) if isinstance(x, dict)]
+    if not any(x.get("approved") is not None or x.get("note") for x in items):
+        return None
+    kept = os.path.splitext(path)[0] + "." + _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+    os.replace(path, kept)
+    print(f"proposals.json held answers or notes; kept as {os.path.basename(kept)}. The new file starts unanswered: copy the answers back by hand (IDs may have changed).", file=sys.stderr)
+    return kept
+
+
 def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: float, title: str | None, allowed: list[str], html: bool = False) -> dict:
     screens = load_screens(snapshots_dir)
     if not screens:
@@ -1951,6 +1978,7 @@ def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: 
     if allowed:
         result["drift"] = analyze_drift(screens, allowed)
     os.makedirs(out_dir, exist_ok=True)
+    keep_answers(os.path.join(out_dir, "proposals.json"))
     with open(os.path.join(out_dir, "proposals.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1, default=lambda o: sorted(o) if isinstance(o, set) else str(o))
     with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as fh:

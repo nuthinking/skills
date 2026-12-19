@@ -24,6 +24,9 @@
 //   --keep-motion           do not emulate prefers-reduced-motion: reduce. It is emulated by default so two
 //                           runs of the same code measure the same; the collector also settles animations.
 //   --headed                show the browser
+//   --driver <dir>          a folder whose node_modules holds playwright or puppeteer, when the app has none
+//                           (looked up there first, then in the current project, this script's folder and $HOME)
+//   --help                  print this text
 //   --browser <path>        browser executable to launch (puppeteer-core and playwright-core ship none;
 //                           without this, puppeteer-core uses the installed Chrome)
 //
@@ -35,12 +38,14 @@
 //     { "setCookie": { "name": "dev_user", "value": "maya" } }   or "dev_user=maya"; set before the next goto
 //     { "click": "button[data-delete]" }               a CSS selector, or { "text": "Delete my shape" } for the
 //                                                      visible button, link or tab with exactly that text
-//                                                      (add "contains": true to match part of it)
+//                                                      (add "contains": true to match part of it). When several
+//                                                      match, the step fails unless "nth" says which (from 1)
 //     { "type": { "selector": "input[name=email]", "text": "maya@example.com" } }   replaces what is there
 //     { "press": "Escape" }                            a key
 //     { "hover": "a.primary" }                         a CSS selector or { "text": ... }
 //     { "wait": 400 }                                  milliseconds, or a CSS selector to wait for (visible)
-//     { "snapshot": "settings-delete-dialog" }         or { "label": ..., "fullPage": false, "filter": "dialog" }
+//     { "snapshot": "settings-delete-dialog" }         or { "label": ..., "fullPage": false, "filter": "dialog" };
+//                                                      focus is dropped first unless "keepFocus": true
 //   A snapshot is saved as <label>__<width>[__dark].json. `filter` collects only that part of the page:
 //   "dialog" for the open dialog, or any CSS selector. `fullPage` is for the screenshot (default true, false
 //   with a filter). A step that fails stops its screen: nothing is snapshotted in a state it did not reach.
@@ -62,6 +67,12 @@ for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a in lists) { while (args[i + 1] && !args[i + 1].startsWith("--")) lists[a].push(args[++i]); continue; }
   if (a.startsWith("--")) { const next = args[i + 1]; if (next && !next.startsWith("--")) { flags[a] = next; i++; } else flags[a] = true; }
+}
+
+if (flags["--help"] || flags["-h"] || args.includes("-h")) {
+  const src = fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n");
+  console.log(src.slice(1, src.findIndex((l, i) => i > 0 && !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));
+  process.exit(0);
 }
 
 const DIALOG = "[role=dialog], [role=alertdialog], dialog[open]";
@@ -101,7 +112,10 @@ const loadSteps = (file) => {
       const v = st[k];
       if (k === "goto") { if (typeof v !== "string" || !v) errors.push(`${at}: "goto" takes a path such as "/settings"`); went = true; }
       else if (k === "setCookie") { if (!cookieOf(v)) errors.push(`${at}: "setCookie" takes { "name": ..., "value": ... } or "name=value"`); }
-      else if (k === "click" || k === "hover") { if (!isTarget(v)) errors.push(`${at}: "${k}" takes a CSS selector or { "text": "..." }`); }
+      else if (k === "click" || k === "hover") {
+        if (!isTarget(v)) errors.push(`${at}: "${k}" takes a CSS selector or { "text": "..." }`);
+        else if (v && typeof v === "object" && v.nth !== undefined && !(Number.isInteger(v.nth) && v.nth >= 1)) errors.push(`${at}: "nth" must be a whole number from 1 (which of several elements with that text, in page order)`);
+      }
       else if (k === "type") { if (!v || typeof v !== "object" || typeof v.selector !== "string" || !v.selector || typeof v.text !== "string") errors.push(`${at}: "type" takes { "selector": "...", "text": "..." }`); }
       else if (k === "press") { if (typeof v !== "string" || !v) errors.push(`${at}: "press" takes a key name such as "Escape"`); }
       else if (k === "wait") { if (!(typeof v === "number" && v >= 0) && !(typeof v === "string" && v)) errors.push(`${at}: "wait" takes milliseconds or a CSS selector`); }
@@ -173,7 +187,7 @@ const markOpened = (d) => {
 };
 // the visible element a person would click for this text: the innermost button, link, tab or label whose
 // text is exactly it (or contains it). Marked with an attribute so both drivers can click it the same way.
-const markByText = ({ text, contains }) => {
+const markByText = ({ text, contains, nth }) => {
   document.querySelectorAll("[data-dc-target]").forEach((el) => el.removeAttribute("data-dc-target"));
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
   const want = norm(text);
@@ -185,12 +199,15 @@ const markByText = ({ text, contains }) => {
   if (!found.length) found = Array.from(document.querySelectorAll("body *")).filter((el) => seen(el) && hit(el));
   // innermost match: a card that contains the button also "contains" its text
   found = found.filter((el) => !found.some((o) => o !== el && el.contains(o)));
-  if (found.length) found[0].setAttribute("data-dc-target", "");
+  // several matches and no "nth": mark nothing, so the caller can refuse to guess
+  const pick = nth ? found[nth - 1] : found.length === 1 ? found[0] : null;
+  if (pick) pick.setAttribute("data-dc-target", "");
   return found.length;
 };
 
 const tryRequire = (name) => {
-  for (const from of [path.join(process.cwd(), "package.json"), import.meta.url]) {
+  const extra = typeof flags["--driver"] === "string" ? [path.join(path.resolve(flags["--driver"]), "package.json")] : [];
+  for (const from of [...extra, path.join(process.cwd(), "package.json"), import.meta.url]) {
     try { return createRequire(from)(name); } catch (e) { /* next */ }
   }
   try { return createRequire(path.join(process.env.HOME || "/", "package.json"))(name); } catch (e) { return null; }
@@ -204,8 +221,9 @@ const ppFull = pw ? null : tryRequire("puppeteer");
 const pp = pw ? null : ppFull || tryRequire("puppeteer-core");
 
 if (!pw && !pp) {
-  console.error(`No browser driver found (playwright, playwright-core, puppeteer or puppeteer-core) in this project or globally.
-Nothing was installed. Use the receiver flow instead:
+  console.error(`No browser driver found (playwright, playwright-core, puppeteer or puppeteer-core) in this project, next to this script or in $HOME.
+Nothing was installed. If one is installed elsewhere, pass --driver <folder that contains its node_modules>
+(and --browser <path> for playwright-core or puppeteer-core). Otherwise use the receiver flow:
   1. node ${path.relative(process.cwd(), path.join(here, "receive.mjs"))} --out ${path.relative(process.cwd(), out)}
   2. Open each page in your browser tool at the viewport you want, with reduced motion emulated if the tool can,
      then evaluate the contents of ${path.relative(process.cwd(), path.join(here, "collect-styles.js"))} in the page. Each evaluation saves one file.${stepScreens.length ? `
@@ -272,8 +290,10 @@ const resolveTarget = async (s, target) => {
   if (typeof target === "string") return target;
   if (target.selector) return target.selector;
   let n = 0;
-  for (let t = 0; t < 50 && !n; t++) { n = await s.page.evaluate(markByText, { text: target.text, contains: !!target.contains }); if (!n) await sleep(100); }
+  for (let t = 0; t < 50 && !n; t++) { n = await s.page.evaluate(markByText, { text: target.text, contains: !!target.contains, nth: target.nth || 0 }); if (!n) await sleep(100); }
   if (!n) throw new Error(`nothing visible with the text "${target.text}"`);
+  if (target.nth && target.nth > n) throw new Error(`"nth": ${target.nth} but only ${n} visible element${n > 1 ? "s have" : " has"} the text "${target.text}"`);
+  if (n > 1 && !target.nth) throw new Error(`${n} visible elements have the text "${target.text}"; add "nth" (1 to ${n}, in page order) or use a selector`);
   return "[data-dc-target]";
 };
 
@@ -345,6 +365,9 @@ const runScreen = async (browser, sc, vp, scheme, results) => {
         const o = typeof st.snapshot === "string" ? { label: st.snapshot } : st.snapshot;
         const label = pending.shift();
         const filter = o.filter === "dialog" ? DIALOG : o.filter || null;
+        // a field that was typed into stays focused and would be measured with its focus ring: the resting
+        // state is wanted unless the step asks for the focus ("keepFocus": true)
+        if (!o.keepFocus) await s.page.evaluate(() => { const a = document.activeElement; if (a && a !== document.body && !a.closest("[role=dialog], [role=alertdialog], dialog[open]")) a.blur(); });
         await sleep(wait);
         const snap = await collect(s, label, { filter, fullPage: o.fullPage !== undefined ? !!o.fullPage : !filter });
         results.push({ name: label, elements: snap.elements.length, ok: true });

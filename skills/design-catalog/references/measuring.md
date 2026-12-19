@@ -5,7 +5,7 @@ The design language is what the app renders, not what the source says. Vibe-code
 ## 1. Start the app and list the screens
 
 - Find how to run it: `package.json` scripts (`dev`), README, `.env.example`. Start the dev server (the dev build keeps React component names, which the snapshots use to point at source). Note the port it prints. Never run against production.
-- Build the screen list from `scan_source.py` routes, the Product Map (`/product`) if the repo has one, and the navigation you see. Pick every distinct screen type, not every record: `/tasks` and `/tasks/101`, but not `/tasks/102` too. Include login, settings, empty and error states if they can be reached. Six to fifteen screens is typical.
+- Build the screen list from `scan_source.py` routes, the Product Map (`/product`) if the repo has one, and the navigation you see. Pick every distinct screen type, not every record: `/tasks` and `/tasks/101`, but not `/tasks/102` too. Include login, settings, empty and error states if they can be reached. Leave out pages the framework draws and the app did not style (Next's built-in 404, an error overlay): their fonts and paddings are not the app's and would become decisions. Six to fifteen screens is typical.
 - Authenticated apps: use a test account from `.env` or ask for one; sign in once in the browser tool, then snapshot. With `snapshot.mjs`, pass `--storage-state` or `--cookie`, or sign in inside a steps file (below).
 - Motion: measure with `prefers-reduced-motion: reduce` emulated, in the browser tool if it can and by default in `snapshot.mjs`. An animation caught halfway is a different opacity, radius or position on every run. Use the same setting for every measurement of the app; a snapshot records it (`reducedMotion`) and `compare.py` says when two sides differ.
 - Dark mode: only if the app has it (scan shows `dark:` variants or a theme toggle). Snapshot each screen in both schemes; the receiver names dark files `__dark`.
@@ -39,7 +39,7 @@ Then in the page: evaluate the contents of `<skill>/scripts/collect-styles.js` (
 node <skill>/scripts/snapshot.mjs --base http://localhost:3000 --paths / /tasks /tasks/101 /settings /login --screenshot
 ```
 
-Options: `--viewport 390x844` (repeatable), `--scheme dark --dark-class dark`, `--storage-state auth.json`, `--cookie name=value`, `--paths-file screens.txt`, `--steps screens.json` (below), `--browser <path>` (with `puppeteer-core` it uses the installed Chrome when this is not given). Reduced motion is emulated unless you pass `--keep-motion`. It exits with code 2 and instructions for A when no driver is found.
+Options: `--viewport 390x844` (repeatable), `--scheme dark --dark-class dark`, `--storage-state auth.json`, `--cookie name=value`, `--paths-file screens.txt`, `--steps screens.json` (below), `--browser <path>` (with `puppeteer-core` it uses the installed Chrome when this is not given), `--driver <dir>` (a folder whose `node_modules` holds the driver, when the app has none; the script otherwise looks in the app, next to itself and in `$HOME`), `--help`. Reduced motion is emulated unless you pass `--keep-motion`. It exits with code 2 and instructions for A when no driver is found.
 
 Either way the collector settles animations before it reads styles: one that ends is finished, one that loops is held at its first frame while measuring and then resumed. That covers CSS animations and transitions. Motion driven by script (a canvas, a timer, a carousel) is only still when the app honours reduced motion.
 
@@ -106,11 +106,16 @@ The first screen opens a dialog and measures only the dialog. The second signs i
 |---|---|
 | `goto` | A path on `--base`, or a full URL. |
 | `setCookie` | `{ "name", "value" }` or `"name=value"`, on the base URL's host. Put it before the `goto` that needs it. Use the sign-in route the app has for development (a dev cookie, a seeded session); never a real account's password in this file. |
-| `click`, `hover` | A CSS selector, or `{ "text": "Delete my shape" }` for the visible button, link or tab with exactly that text (`"contains": true` to match part of it). Prefer text: it survives a migration that changes the markup. |
+| `click`, `hover` | A CSS selector, or `{ "text": "Delete my shape" }` for the visible button, link or tab with exactly that text (`"contains": true` to match part of it). Prefer text: it survives a migration that changes the markup. When several visible elements have that text the step fails and says how many; add `"nth": 2` (from 1, in page order) or use a selector. It never picks one silently. |
 | `type` | `{ "selector", "text" }`. Replaces what the field holds. |
 | `press` | A key: `"Escape"`, `"Enter"`, `"Tab"`. |
 | `wait` | Milliseconds, or a CSS selector to wait for. Prefer a selector. |
 | `snapshot` | A label, or `{ "label", "filter", "fullPage" }`. Saved as `<label>__<width>.json`. `filter` measures part of the page: `"dialog"` for the open dialog, or a CSS selector. `fullPage` is for the screenshot. |
+
+Two things keep a steps snapshot from distorting the analysis:
+
+- **A state of a screen that is already measured counts that whole screen again.** Every snapshot in the folder is analysed as a screen, so `/tasks` plus `/tasks` with a filter chip clicked doubles every value on `/tasks`, and a look seen on one screen can come out as the most used. Give such a snapshot a `filter` for the part that changed (the dialog, the form step, the opened menu), or keep it out of the analysed folder with `--out` and use it only for the before/after comparison. The summary says when a path was measured more than once at one size.
+- **Focus is dropped before a snapshot**, so a field that was typed into is measured at rest, not with its focus ring. To measure the focus state on purpose, set `"keepFocus": true` on the snapshot and give it a `filter` for that field.
 
 A screen may set `viewport` (one `"WxH"` or a list); without it the `--viewport` values apply. Each screen runs in a fresh browser context, so a cookie set for one never leaks into the next. A step that fails stops its screen and the run exits 1, naming the step: nothing is measured in a state that was not reached. A click on something covered (a fixed bar over a button at the bottom of the page) is reported as covered instead of landing on the wrong element.
 
@@ -121,7 +126,8 @@ With a browser tool (way A), the same file is the checklist: do each step by han
 Two measurements of unchanged code must be identical, or every later comparison reports changes nobody made. So the baseline is taken twice:
 
 ```bash
-# first run -> .design-catalog/before, second run -> .design-catalog/snapshots, same commands and steps file
+# run 1 -> .design-catalog/snapshots (the run that is analysed); copy it: cp -r .design-catalog/snapshots .design-catalog/before
+# run 2 -> .design-catalog/snapshots again, same commands and steps file, nothing changed in between
 python3 <skill>/scripts/compare.py .design-catalog/before .design-catalog/snapshots --out .design-catalog/compare.md
 ```
 
@@ -138,7 +144,7 @@ python3 <skill>/scripts/compare.py .design-catalog/before .design-catalog/snapsh
 python3 <skill>/scripts/compare.py .design-catalog/before .design-catalog/snapshots --ignore .design-catalog/unstable.json ...
 ```
 
-The report counts what was left out. Check those elements by eye after each step and name them in the final report; an ignore list is a known gap, not a pass.
+Only elements that move or change style are recorded; ones that appear or disappear between runs never fail a comparison and are listed under "Structure" each time. The report counts what was left out. Check those elements by eye after each step and name them in the final report; an ignore list is a known gap, not a pass.
 
 ### What the collector cannot see
 
@@ -156,7 +162,7 @@ Outputs in `.design-catalog/`:
 
 - `report.html`: the page the user reviews. Open it in the browser (file URL) and screenshot the top for the conversation when you can.
 - `summary.md`: the same decisions as text, for relaying in chat.
-- `proposals.json`: the decisions with `approved: null`. You fill in `approved`, `name` and `note` as the user answers; `compare.py` reads the approved ones.
+- `proposals.json`: the decisions with `approved: null`. You fill in `approved`, `name` and `note` as the user answers; `compare.py` reads the approved ones. Running the analysis again writes a new one with new IDs; a file that already holds answers or notes is kept beside it under a dated name, and the answers have to be copied back by hand. So add missing screens before you start recording answers.
 - `drift.md` / `drift.json` with `--allowed`.
 
 The colour threshold (`--threshold`, default 0.03 in OKLab) merges values a person would not tell apart in a UI. Lower it to 0.02 if the app has a deliberately fine grey scale; raise to 0.04 for a very drifted app. White and black never merge with neighbours; a tint never merges with a grey; two pale tints of different hue never merge.

@@ -170,6 +170,8 @@ class Mapping:
         if area == "contrast":
             to = C.parse(str(d.get("to") or ""))
             if not to:
+                if "fails" in d or "worst_ratio" in d:
+                    return "the analysis found no single fix for this contrast failure, so approving it approves no change; set `to` to the colour the owner chose"
                 return "a contrast decision needs `to` (the colour that passes)"
             self.allowed_colors.append((to, did))
             if not self._colors_from(d, to):
@@ -381,7 +383,8 @@ def compare_screen(name: str, before: dict, after: dict, mapping: Mapping, toler
 
 def differing(results: list[dict]) -> dict[str, list[str]]:
     """Per screen, the selectors of elements that moved or changed style: after two runs of unchanged code,
-    the elements that cannot be measured repeatably."""
+    the elements that cannot be measured repeatably. Elements that appear or disappear between runs are not
+    listed: they never fail a comparison, they are reported under Structure to be read by eye."""
     out = {}
     for r in results:
         sels = sorted({it["sel"] for it in r["layout"] + r["unapproved"] + r["approved"]})
@@ -406,7 +409,7 @@ def summarize(results: list[dict], mapping: Mapping, before_only: list[str], aft
     if mapping.warnings:
         lines.append(f"## Decisions not understood ({len(mapping.warnings)})")
         lines.append("")
-        lines.append("Nothing was approved from these, so the changes they describe are listed as unapproved. Format: references/apply.md, *Decisions you add by hand*.")
+        lines.append("Nothing was approved from these, so the changes they describe are listed as unapproved. For a decision you added, the format is in references/apply.md, *Decisions you add by hand*.")
         lines.append("")
         for w in mapping.warnings:
             lines.append(f"- {w}")
