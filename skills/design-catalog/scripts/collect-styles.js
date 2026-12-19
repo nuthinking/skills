@@ -10,15 +10,19 @@
 //   filter   CSS selector; only matching elements and their descendants are collected (use after hovering/focusing one).
 //   label    overrides the file name the receiver writes (default: derived from the path and viewport).
 //   endpoint receiver base URL (default http://127.0.0.1:4848). Set to null to always return JSON.
+//   motion   "freeze" (default) or "keep". Freezing makes two measurements of the same page agree: animations
+//            that end are finished, looping ones are held at their first frame while measuring, then resumed.
 //
 // Snapshot schema (version 1):
 // { version, url, path, title, viewport:{width,height}, dpr, colorScheme, backdrop (background behind the collected root), label, collectedAt,
+//   reducedMotion (prefers-reduced-motion matched), motion:{finished, held} (animations settled for the measurement),
 //   rootVars:{ "--name": "value" }, fonts:[family...], styles:[{prop:value...}], elements:[{...}] }
 // element: { i, p (parent index or -1), t (tag), sel (selector path), r:[x,y,w,h], txt (own text, trimmed, max 60),
-//            role, dc (data-component), rc:[react component chain, nearest first], cls (class attribute, max 300), s (index into styles) }
+//            role, dc (data-component), rc:[react component chain, nearest first], cls (class attribute, max 300), s (index into styles),
+//            pos ("fixed" | "sticky" | "absolute", when not in the flow), ah (true inside aria-hidden="true") }
 
 (async () => {
-  const opts = Object.assign({ filter: null, label: null, endpoint: "http://127.0.0.1:4848" }, window.__dc || {});
+  const opts = Object.assign({ filter: null, label: null, endpoint: "http://127.0.0.1:4848", motion: "freeze" }, window.__dc || {});
   const PROPS = [
     "color", "background-color", "background-image",
     "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
@@ -113,11 +117,25 @@
     return t.slice(0, 60);
   };
 
-  // --- settle animations so measurements are stable
-  try { document.getAnimations().forEach((a) => { try { a.finish(); } catch (e) {} }); } catch (e) {}
+  // --- settle animations so two measurements of the same page agree. One that ends is finished (its end
+  // state is the resting state). One that loops cannot be finished: it is held at its first frame while the
+  // styles are read, then resumed, so a spinner or a pulsing bar is not caught at a random moment.
+  const held = [];
+  const motion = { finished: 0, held: 0 };
+  if (opts.motion !== "keep") {
+    try {
+      for (const a of document.getAnimations()) {
+        try { a.finish(); motion.finished++; }
+        catch (e) {
+          try { const was = { a, time: a.currentTime, running: a.playState === "running" }; a.pause(); a.currentTime = 0; held.push(was); motion.held++; } catch (e2) {}
+        }
+      }
+    } catch (e) {}
+  }
+  const resume = () => { for (const h of held) { try { h.a.currentTime = h.time; if (h.running) h.a.play(); } catch (e) {} } };
 
   const root = opts.filter ? document.querySelector(opts.filter) : document.body;
-  if (!root) return JSON.stringify({ error: `filter "${opts.filter}" matched nothing` });
+  if (!root) { resume(); return JSON.stringify({ error: `filter "${opts.filter}" matched nothing` }); }
 
   const styleIndex = new Map();
   const styles = [];
@@ -177,6 +195,9 @@
     if (el.tagName === "INPUT") entry.type = el.type;
     if (el.disabled) entry.disabled = true;
     if (el === document.activeElement && el !== document.body) entry.focused = true;
+    // where it sits and whether it is decoration: kept beside the styles, so comparing two snapshots ignores them
+    const pos = cs.position; if (pos === "fixed" || pos === "sticky" || pos === "absolute") entry.pos = pos;
+    if (el.closest('[aria-hidden="true"]')) entry.ah = true;
     indexOf.set(el, entry.i);
     elements.push(entry);
   }
@@ -197,6 +218,8 @@
       return document.documentElement.classList.contains("dark") || document.documentElement.dataset.theme === "dark" ? "dark" : "light";
     })(),
     prefersDark: matchMedia("(prefers-color-scheme: dark)").matches,
+    reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+    motion,
     // the nearest painted background above the collected root (html for a full page), so text contrast
     // can be judged; null when an image or gradient is in the way or nothing is painted (white canvas)
     backdrop: (() => {
@@ -216,6 +239,7 @@
     elements,
   };
   const json = JSON.stringify(snapshot);
+  resume();
 
   if (opts.endpoint) {
     try {

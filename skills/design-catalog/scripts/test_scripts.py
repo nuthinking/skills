@@ -435,6 +435,245 @@ class LibraryTests(unittest.TestCase):
         r = self.small_project(self.REACT, files)
         self.assertEqual(r["component_candidates"], [])  # selectable chips are not buttons
 
+    FIELD = ('export function Field(p: any) { return <input className="w-full rounded-control border border-line bg-bg px-4 py-3" {...p} />; }\n'
+             'export function FieldGroup({ children }: any) { return <div className="flex items-center rounded-control border border-line bg-bg px-4">{children}</div>; }\n')
+
+    def test_inputs_inside_a_group_are_intended(self):
+        # a prefix + transparent input inside FieldGroup, and one inside a hand-built bordered box: neither bypasses Field
+        bare = '<input className="min-w-0 flex-1 bg-transparent py-3 placeholder:text-faint disabled:text-dim" onChange={(e) => set(e.target.value)} />'
+        files = {"src/components/ui/Field.tsx": self.FIELD,
+                 "src/components/Editor.tsx": f'import {{ Field, FieldGroup }} from "@/components/ui/Field";\nexport function Editor() {{ return <form><Field name="a" /><FieldGroup><span className="text-dim">shapes.design/</span>{bare}</FieldGroup></form>; }}\n',
+                 "src/components/Embed.tsx": f'import {{ FieldGroup }} from "@/components/ui/Field";\nexport function Embed() {{ return <FieldGroup className="mt-2"><input className="w-full rounded-full border border-line bg-panel px-4 py-2" /></FieldGroup>; }}\n',
+                 "src/components/Share.tsx": f'export function Share() {{ return <div className="flex rounded-control border border-line px-4">{bare}</div>; }}\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual([c["name"] for c in r["component_candidates"]], [])
+        alone = {x["file"]: x for x in r["component_left_alone"]}
+        self.assertEqual(set(alone), {"src/components/Editor.tsx", "src/components/Embed.tsx", "src/components/Share.tsx"})
+        self.assertEqual((alone["src/components/Editor.tsx"]["inside"], alone["src/components/Embed.tsx"]["inside"], alone["src/components/Share.tsx"]["inside"]), ("FieldGroup", "FieldGroup", None))
+        self.assertIn("draws no box of its own", alone["src/components/Share.tsx"]["reason"])
+        self.assertIn("input at src/components/Editor.tsx:2: inside FieldGroup", scan_source.to_markdown(r))
+        # styled inputs written out next to Field, outside any group, still bypass it
+        styled = '<input className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2" />'
+        write(os.path.join(self.tmp, "src/components/A.tsx"), f'export function A() {{ return <form>{styled}</form>; }}\n')
+        write(os.path.join(self.tmp, "src/components/B.tsx"), f'export function B() {{ return <div><FieldGroup>{bare}</FieldGroup>{styled}</div>; }}\n')
+        r = scan_source.scan(self.tmp)
+        inp = next(c for c in r["component_candidates"] if c["kind"] == "input")
+        # the candidate carries the app's own name for it, not the scan's word
+        self.assertEqual((inp["name"], inp["action"], inp["uses"], inp["working_name"]), ("Field", "adopt", 2, False))
+        self.assertTrue(scan_source.bare_input("min-w-0 flex-1 bg-transparent py-3 focus:ring-2".split()))
+        self.assertFalse(scan_source.bare_input("flex-1 bg-transparent py-3 border-b border-line".split()))
+
+    def test_icon_only_buttons_are_their_own_candidate(self):
+        button = 'export function Button(p: any) { return <button className="inline-flex items-center rounded-full bg-text px-6 py-3 font-medium text-bg" {...p} />; }\n'
+        icon = '<button type="button" aria-label="Back" onClick={() => go(-1)} className="grid size-10 shrink-0 place-items-center rounded-full bg-panel">×</button>'
+        files = {"src/components/ui/Button.tsx": button,
+                 "src/components/Editor.tsx": f'export function Editor() {{ return <div>{icon}<button aria-label="Download" className="grid h-10 w-10 place-items-center rounded-full bg-panel disabled:opacity-35"><Icon /></button></div>; }}\n',
+                 "src/components/Embed.tsx": f'export function Embed() {{ return <div>{icon}</div>; }}\n'}
+        r = self.small_project(self.REACT, files)
+        cands = {c["name"]: c for c in r["component_candidates"]}
+        self.assertEqual(set(cands), {"IconButton"})  # not "Button: 3 buttons bypass Button.tsx"
+        ib = cands["IconButton"]
+        self.assertEqual((ib["kind"], ib["action"], ib["existing"], ib["uses"], len(ib["files"])), ("icon-button", "create", None, 3, 2))
+        self.assertIn("icon-only buttons (square, no label) written out", ib["evidence"])
+        self.assertIn("a look of their own, not copies of the labelled button", ib["evidence"])
+        self.assertTrue(ib["working_name"])  # "IconButton" is a handle for the report, not a component to build
+        dec, _ = analyze.library_decisions(r, [])
+        self.assertEqual((dec[0]["name"], dec[0]["target"]), ("IconButton", "src/components/ui/IconButton.jsx"))
+        self.assertIn("Whether they become a component in src/components/ui/IconButton.jsx, a size of the app's Button, or stay as written is the owner's call", dec[0]["proposal"])
+        self.assertEqual(dec[0]["api"]["constant"]["radius"], "rounded-full")
+        self.assertEqual({v["property"] for v in dec[0]["api"]["varies"]}, {"size"})  # size-10 in two, h-10 w-10 in one: reported, not judged
+        # a labelled pill written out in two files is still a Button that bypasses the component
+        pill = '<button type="button" className="shrink-0 rounded-full bg-panel px-4 py-2 font-medium">Set manually</button>'
+        write(os.path.join(self.tmp, "src/components/C.tsx"), f'export function C() {{ return <div>{pill}</div>; }}\n')
+        write(os.path.join(self.tmp, "src/components/D.tsx"), f'export function D() {{ return <div>{pill}</div>; }}\n')
+        r = scan_source.scan(self.tmp)
+        cands = {c["name"]: c for c in r["component_candidates"]}
+        self.assertEqual((cands["Button"]["uses"], cands["Button"]["action"], cands["IconButton"]["uses"]), (2, "adopt", 3))
+        self.assertEqual([c["name"] for c in r["component_candidates"]], ["Button", "IconButton"])
+        # when Button already has an icon size (shadcn), the hand-written ones do bypass something
+        write(os.path.join(self.tmp, "src/components/ui/Button.tsx"), 'const sizes = { default: "h-9 px-4", icon: "size-9" };\n' + button)
+        ib = next(c for c in scan_source.scan(self.tmp)["component_candidates"] if c["name"] == "IconButton")
+        self.assertEqual((ib["action"], ib["existing"]["file"]), ("adopt", "src/components/ui/Button.tsx"))
+        self.assertIn('Button already has size "icon"', ib["evidence"])
+        for cls, expected in (("grid size-10 place-items-center rounded-full bg-panel", True), ("h-10 w-10 rounded-md border", True), ("size-10 px-4 rounded-full bg-panel", False),
+                              ("h-10 px-6 rounded-full bg-text", False), ("h-10 w-full rounded-full bg-text", False), ("size-40 rounded-xl bg-panel", False)):
+            self.assertEqual(scan_source.icon_only(cls.split()), expected, cls)
+
+    CARDS = {  # one container per line, from line 3
+        "src/app/page.tsx": ['<div className="mt-8 flex flex-col gap-4 rounded-card bg-panel p-6">a</div>',  # panel: a grey fill, no border
+                             '<div className="rounded-card bg-panel p-8 sm:p-10">b</div>',  # panel, another padding
+                             '<div aria-hidden className="rounded-card-sm bg-bg p-4 shadow-float">deco</div>',  # a piece of an illustration
+                             '<div className="aspect-[5/3] overflow-hidden rounded-card bg-panel"><img /></div>'],  # a media frame
+        "src/components/Match.tsx": ['<section className="rounded-card bg-panel p-6">c</section>', '<div className="rounded-card border border-line p-7">outline</div>'],
+        "src/components/Share.tsx": ['<div className="rounded-card border border-line p-5">outline</div>', '<div className="rounded-card bg-bg p-6 shadow-raised hover:shadow-float">raised</div>'],
+        "src/components/Editor.tsx": ['<div className="fixed inset-x-4 bottom-4 rounded-card bg-bg px-5 py-3 shadow-float">save bar</div>',
+                                      '<div className="flex h-14 items-center rounded-control bg-panel px-3">row</div>',
+                                      '<div className="absolute right-0 top-12 rounded-card bg-bg p-2 shadow-float">menu</div>',
+                                      '<div className="size-10 rounded-full bg-panel p-2">avatar</div>', '<div className="rounded-card p-6 hover:bg-panel">plain</div>'],
+    }
+
+    def card_project(self) -> dict:
+        return self.small_project(self.REACT, {f: "export default function X() {\n  return <main>\n" + "\n".join(lines) + "\n</main>;\n}\n" for f, lines in self.CARDS.items()})
+
+    def test_cards_are_grouped_by_the_classes_the_code_writes(self):
+        r = self.card_project()
+        card = next(c for c in r["component_candidates"] if c["name"] == "Card")
+        src = card["sources"][0]
+        self.assertEqual((card["uses"], len(card["files"]), src["looks"]), (6, 3, 3))
+        # the looks are the app's own paint classes: nothing is named or classified by the scan
+        paints = {t["paint"]: t for t in src["paints"]}
+        self.assertEqual({k: v["uses"] for k, v in paints.items()}, {"bg-panel": 3, "border border-line": 2, "bg-bg shadow-raised": 1})
+        self.assertEqual(paints["bg-panel"]["paddings"], ["p-6", "p-8"])  # the breakpoint padding is not a third
+        self.assertEqual(paints["border border-line"]["locations"], ["src/components/Match.tsx:4", "src/components/Share.tsx:3"])
+        # what every use shares and where they differ: the material for the API, with no verdict attached
+        self.assertEqual(src["api"]["constant"], {"radius": "rounded-card"})
+        varies = {v["property"]: v["values"] for v in src["api"]["varies"]}
+        self.assertEqual(varies["fill"], [["bg-panel", 3], ["none", 2], ["bg-bg", 1]])
+        self.assertEqual(varies["padding"], [["p-6", 3], ["p-8", 1], ["p-7", 1], ["p-5", 1]])
+        self.assertEqual(set(varies), {"fill", "border", "shadow", "padding"})
+        self.assertEqual({x["reason"]: x["uses"] for x in src["left_out"]}, {"bar": 1, "decorative": 1, "overlay": 1, "frame": 1, "row": 1})
+        self.assertEqual(len(src["containers"]), 11)  # the avatar and the hover-only box are not containers at all
+        self.assertIn("in 3 looks as the code writes them (`bg-panel` 3, `border border-line` 2, `bg-bg shadow-raised` 1), padding differs between uses; 5 more rounded containers left out as not cards (1 bar, 1 decorative, 1 overlay, 1 frame, 1 row)", card["evidence"])
+        md = scan_source.to_markdown(r)
+        self.assertIn("- `bg-panel` ×3; paddings p-6, p-8 (", md)
+        self.assertIn("- Card: the same in every use: radius `rounded-card`; fill varies (`bg-panel` ×3, none ×2, `bg-bg` ×1)", md)
+        self.assertIn("- left out ×1, fixed or sticky: a bar or overlay, not a card (src/components/Editor.tsx:3)", md)
+        # without measurements the question is built from the source alone; a look written once is a one-off
+        dec, _ = analyze.library_decisions(r, [])
+        d = next(x for x in dec if x["name"] == "Card")
+        self.assertEqual([t["look"] for t in d["looks"]], ["bg-panel", "border border-line"])
+        self.assertEqual(d["question"], "Card in the 2 looks the code already writes: `bg-panel` | `border border-line`, padding set where each is used; these 6 stay as they are (1 fixed bar, 1 decoration, 1 overlay, 1 frame, 1 row, 1 one-off)?")
+        self.assertEqual(d["short"], "2 looks as the code writes them: `bg-panel` | `border border-line`; 6 other rounded containers stay as they are")
+        self.assertIn("one variant per look the code already writes", d["proposal"])
+        self.assertIn("The variant prop and its names are the app's to give", d["proposal"])  # no prop or name is invented
+        self.assertNotIn("tone", json.dumps(d))
+        self.assertEqual(d["api"], src["api"])
+
+    def test_measured_cards_looks_left_out_and_one_question(self):
+        r = self.card_project()
+        out = os.path.join(self.tmp, ".design-catalog")
+        snaps = os.path.join(out, "snapshots")
+        os.makedirs(snaps)
+        box = lambda **kw: dict({"color": "rgb(17, 17, 18)", "font-size": "16px", "font-weight": "400", "display": "block", "border-radius": "24px"}, **kw)  # noqa: E731
+        pad = lambda n: {f"padding-{side}": f"{n}px" for side in ("top", "right", "bottom", "left")}  # noqa: E731
+        styles = [
+            {"background-color": "rgb(255, 255, 255)", "color": "rgb(17, 17, 18)", "font-size": "16px", "font-weight": "400", "display": "block"},
+            box(**{"background-color": "rgb(241, 240, 236)"}, **pad(24)),  # 1 panel
+            box(**{"background-color": "rgb(241, 240, 236)"}, **pad(32)),  # 2 panel, other padding
+            box(**{"border-width": "1px", "border-color": "rgb(221, 220, 214)"}, **pad(28)),  # 3 outline, no fill
+            box(**{"background-color": "rgb(255, 255, 255)", "box-shadow": "rgba(0, 0, 0, 0.1) 0px 18px 50px 0px"}, **pad(24)),  # 4 raised
+            box(**{"background-color": "rgb(241, 240, 236)"}),  # 5 frame: no padding
+            box(**{"background-color": "rgb(255, 255, 255)", "box-shadow": "rgba(0, 0, 0, 0.1) 0px 12px 30px 0px", "border-radius": "16px"}, **pad(16)),  # 6 piece inside the frame; also the bar
+            dict(BASE_TEXT),
+            box(**{"background-color": "rgb(248, 238, 242)", "border-radius": "32px"}, **pad(56)),  # 8 full-width wash
+            box(**{"background-color": "rgb(255, 255, 255)"}, **pad(24)),  # 9 white on white: does not show
+        ]
+
+        def screen(name, path, width, body):
+            els = [el(0, -1, "body", "body", [0, 0, width, 2000], "", 0)]
+            for tag, rect, style, extra in body:
+                i = len(els)
+                els.append(el(i, extra.pop("p", 0), tag, f"body > {tag}:nth-of-type({i})", rect, extra.pop("txt", ""), style, **extra))
+                if extra.get("fill", True) and tag != "img":
+                    els.append(el(i + 1, i, "h3", f"body > {tag}:nth-of-type({i}) > h3", [rect[0] + 24, rect[1] + 24, 100, 24], "Title", 7))
+                    els.append(el(i + 2, i, "p", f"body > {tag}:nth-of-type({i}) > p", [rect[0] + 24, rect[1] + 56, 100, 20], "Text", 7))
+            snap = snapshot(name, path, [{k: v for k, v in e.items() if k != "fill"} for e in els], styles)
+            snap["viewport"] = {"width": width, "height": 800}
+            with open(os.path.join(snaps, name + ".json"), "w") as fh:
+                json.dump(snap, fh)
+
+        screen("home__1280", "/", 1280, [
+            ("div", [40, 40, 600, 160], 1, {"cls": "mt-8 flex flex-col gap-4 rounded-card bg-panel p-6"}),
+            ("div", [40, 220, 600, 200], 2, {"cls": "rounded-card bg-panel p-8 sm:p-10"}),
+            ("div", [40, 440, 584, 350], 5, {"cls": "aspect-[5/3] overflow-hidden rounded-card bg-panel", "fill": False}),   # el 7: frame
+            ("div", [80, 480, 300, 155], 6, {"p": 7, "cls": "rounded-card-sm bg-bg p-4 shadow-float", "ah": True}),      # piece inside it
+            ("div", [24, 820, 1232, 472], 8, {"cls": "hiring-wash rounded-panel p-14"}),
+            ("div", [40, 1320, 600, 160], 9, {"cls": "rounded-card bg-bg p-6"}),
+            ("div", [16, 720, 1248, 64], 6, {"cls": "fixed inset-x-4 bottom-4 rounded-card bg-bg px-5 py-3 shadow-float", "pos": "fixed"}),
+            ("div", [700, 40, 400, 300], 4, {"cls": "rounded-card bg-bg p-6 shadow-raised hover:shadow-float"}),
+        ])
+        screen("match__1280", "/match", 1280, [
+            ("section", [40, 40, 600, 160], 1, {"cls": "rounded-card bg-panel p-6"}),
+            ("div", [40, 220, 600, 200], 3, {"cls": "rounded-card border border-line p-7"}),
+            ("div", [40, 440, 600, 200], 3, {"cls": "rounded-card border border-line p-5"}),
+        ])
+        # the same panel on a phone spans the page: still a card, not a layout section
+        screen("match__390", "/match", 390, [("section", [16, 40, 358, 160], 1, {"cls": "rounded-card bg-panel p-6"})])
+        with open(os.path.join(out, "scan.json"), "w") as fh:
+            json.dump(r, fh)
+        result = analyze.analyze(snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=True)
+        cards = {d["family"]: d for d in result["decisions"] if d["area"] == "card"}
+        self.assertEqual(set(cards), {"bg-panel", "border border-line", "bg-bg shadow-raised"})  # called what the code calls them
+        self.assertTrue(all(d["action"] == "keep" for d in cards.values()))  # three looks are not three variants to merge
+        self.assertNotIn("cards", {g["key"] for g in result["groups"]})
+        panel = cards["bg-panel"]
+        self.assertEqual(panel["survivor"]["count"], 4)
+        self.assertEqual(sorted(panel["survivor"]["paddings"]), ["24px", "32px"])
+        self.assertEqual(set(panel["survivor"]["signature"]), {"background-color"})  # padding and radius are not part of the look
+        self.assertIn("Padding differs (24px, 32px): it stays where each card is used. Radius is 24px on all of them.", panel["proposal"])
+        u = next(d for d in result["decisions"] if d["area"] == "component" and d["name"] == "Card")
+        self.assertEqual([t["look"] for t in u["looks"]], ["bg-panel", "border border-line"])
+        self.assertEqual(u["looks"][0]["sources"], ["src/app/page.tsx:3", "src/app/page.tsx:4", "src/components/Match.tsx:3"])  # measured containers point at their source
+        self.assertEqual(u["left_out_counts"], {"frame": 1, "nested": 1, "section": 1, "bar": 1, "one-off": 1, "overlay": 1, "row": 1})
+        self.assertEqual(u["question"], "Card in the 2 looks the code already writes: `bg-panel` | `border border-line`, padding set where each is used; these 7 stay as they are (1 frame, 1 illustration piece, 1 layout section, 1 fixed bar, 1 overlay, 1 row, 1 one-off)?")
+        lib = result["groups"][-1]
+        self.assertIn("Card (2 looks as the code writes them: `bg-panel` | `border border-line`; 7 other rounded containers stay as they are)", lib["proposal"])
+        with open(os.path.join(out, "summary.md"), encoding="utf-8") as fh:
+            summary = fh.read()
+        self.assertIn("  - Ask it as: “Card in the 2 looks the code already writes", summary)
+        self.assertIn("  - `border border-line`: border 1px #dddcd6; padding 28px; radius 24px; at src/components/Match.tsx:4, src/components/Share.tsx:3", summary)
+        self.assertIn("  - From the code, the same in every use: radius `rounded-card`; fill varies", summary)
+        self.assertIn("  - left out, fixed or sticky: a bar or overlay, not a card: src/components/Editor.tsx:3", summary)
+        # one container that looks different on a phone is responsive design, not two variants of a card
+        with open(os.path.join(snaps, "match__390.json")) as fh:
+            phone = json.load(fh)
+        phone["styles"][1] = dict(phone["styles"][1], **{"border-radius": "16px", "background-color": "rgb(237, 236, 231)"})
+        with open(os.path.join(snaps, "match__390.json"), "w") as fh:
+            json.dump(phone, fh)
+        os.remove(os.path.join(snaps, "home__1280.json"))
+        result = analyze.analyze(snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=False)
+        panel = next(d for d in result["decisions"] if d["area"] == "card" and d["family"] == "bg-panel")
+        self.assertEqual((panel["action"], len(panel["variants"])), ("keep", 2))
+        self.assertIn("one container, measured at several sizes", panel["title"])
+
+    def test_any_repeated_styled_element_is_reported_without_a_name(self):
+        # not a button, field, card or badge: the scan has no word for it and does not need one
+        heading = '<h2 className="text-balance text-4xl font-semibold leading-[1.06] tracking-[-0.03em] sm:text-5xl">Title</h2>'
+        link = '<a href="/x" className="text-sm font-medium text-dim underline decoration-line hover:text-text">More</a>'
+        files = {"src/app/page.tsx": f'export default function A() {{ return <main>{heading}{heading}<div className="flex items-center justify-between gap-4">x</div></main>; }}\n',
+                 "src/app/b/page.tsx": f'export default function B() {{ return <main>{heading.replace("Title", "Other")}{link}<div className="flex items-center justify-between gap-4">y</div></main>; }}\n',
+                 "src/app/c/page.tsx": f'export default function C() {{ return <main>{link}<div className="flex items-center justify-between gap-4">z</div></main>; }}\n'}
+        r = self.small_project(self.REACT, files)
+        cands = r["component_candidates"]
+        self.assertEqual([(c["name"], c["kind"], c["uses"], len(c["files"])) for c in cands], [("Repeated <h2>", "repeated", 3, 2)])  # the link is only written twice; layout rows are not a look
+        c = cands[0]
+        self.assertTrue(c["working_name"])
+        self.assertIn("the same <h2> written out 3 times in 2 files", c["evidence"])
+        self.assertIn("the code has no name for it", c["evidence"])
+        self.assertEqual(c["sources"][0]["api"]["varies"], [])
+        md = scan_source.to_markdown(r)
+        self.assertIn("observations to put to the owner, not components to build", md)
+        self.assertIn('"Repeated <h2>" is a working label, not a name to impose', md)
+        dec, _ = analyze.library_decisions(r, [])
+        self.assertEqual(dec[0]["target"], "src/components/ui/")  # no file name is suggested for something the code has not named
+        self.assertIn("What it is, what it is called and what props it takes are theirs to say", dec[0]["proposal"])
+        self.assertIn("Leaving them as written is a valid answer.", dec[0]["proposal"])
+
+    def test_suggestions_do_not_force_components_or_names(self):
+        library_project(self.tmp)
+        r = scan_source.scan(self.tmp)
+        cands = {c["name"]: c for c in r["component_candidates"]}
+        self.assertTrue(cands["Button"]["working_name"])
+        self.assertEqual(cands["Button"]["app_words"], [".btn", ".btn-quiet"])  # where to look for a name: what the code calls it
+        dec, meta = analyze.library_decisions(r, [])
+        b = next(d for d in dec if d["name"] == "Button")
+        self.assertTrue(b["proposal"].startswith("Suggested: one shared component in src/components/ui/Button.tsx"))
+        self.assertIn("with the variants the code already has (quiet)", b["proposal"])
+        self.assertIn('"Button" is a working name (the code calls it .btn, .btn-quiet): its name and props are settled with the owner. Leaving them as written is a valid answer.', b["proposal"])
+        groups = analyze.build_groups(dec, {"colors": {"hue_groups": []}, "library": meta}, {})
+        self.assertIn("Which to make, what each is called and what props it takes are the owner's to decide", groups[-1]["proposal"])
+        self.assertIn('Answer per item ("U1 yes, U3 leave as is")', groups[-1]["proposal"])
+
     def test_library_group_without_candidates(self):
         fake_project(self.tmp)
         out = os.path.join(self.tmp, ".design-catalog")
@@ -580,6 +819,167 @@ class AnalyzeCompareTests(unittest.TestCase):
         mapping = compare.Mapping(json.loads(json.dumps(result, default=lambda o: sorted(o) if isinstance(o, set) else str(o))), False)
         r = compare.compare_screen("settings", compare.load(snaps)["settings__1280.json"], compare.load(after)["settings__1280.json"], mapping, 1.0)
         self.assertEqual(len(r["unapproved"]), 4, r)
+
+    def pair(self, before_styles: dict, after_styles: dict) -> tuple[dict, dict]:
+        """Two snapshots of one element whose styles differ as given."""
+        mk = lambda st: snapshot("x", "/", [el(0, -1, "div", "body > div", [0, 0, 100, 40], "Hi", 0)], [dict(BASE_TEXT, **st)])  # noqa: E731
+        return mk(before_styles), mk(after_styles)
+
+    def test_hand_added_decisions(self):
+        # the minimal format an agent writes when the owner reshapes a proposal in conversation
+        hand = {"decisions": [
+            {"id": "X1", "area": "color", "from": "#6b7280", "to": "#52525b", "approved": True, "note": "owner: darker secondary text"},
+            {"id": "X2", "area": "colour", "from": "#6b6a66", "to": "rgb(17 17 18 / 0.62)", "approved": True, "note": "dim becomes text at 62%"},
+            {"id": "X3", "area": "font_size", "from": [13, "15px"], "to": 14, "approved": True},
+            {"id": "X4", "area": "radius", "from": "28px", "to": 32, "approved": True},
+            {"id": "X5", "area": "shadow", "from": ["0 10px 30px rgb(0 0 0 / 0.08)", "0 12px 30px rgba(0,0,0,0.12)"], "to": "0 12px 30px rgb(0 0 0 / 0.1)", "approved": True},
+            {"id": "X6", "area": "radius", "from": 10, "to": 12, "approved": False},
+        ]}
+        m = compare.Mapping(hand, False)
+        self.assertEqual(m.warnings, [])
+        self.assertEqual(m.approved_ids, ["X1", "X2", "X3", "X4", "X5"])
+        cases = [
+            ({"color": "rgb(107, 114, 128)"}, {"color": "rgb(82, 82, 91)"}, "X1"),
+            ({"color": "rgb(107, 106, 102)"}, {"color": "rgba(17, 17, 18, 0.62)"}, "X2"),
+            ({"color": "rgb(107, 106, 102)"}, {"color": "rgb(17, 17, 18)"}, None),  # same colour, wrong alpha: not what was approved
+            ({"color": "rgb(107, 106, 102)"}, {"color": "rgba(17, 17, 18, 0.3)"}, None),
+            ({"font-size": "13px"}, {"font-size": "14px"}, "X3"),
+            ({"font-size": "15px"}, {"font-size": "14px"}, "X3"),
+            ({"font-size": "12px"}, {"font-size": "14px"}, None),
+            ({"border-radius": "28px"}, {"border-radius": "32px"}, "X4"),
+            ({"border-radius": "10px"}, {"border-radius": "12px"}, None),  # X6 was rejected
+            ({"box-shadow": "rgba(0, 0, 0, 0.08) 0px 10px 30px 0px"}, {"box-shadow": "rgba(0, 0, 0, 0.1) 0px 12px 30px 0px"}, "X5"),
+            ({"box-shadow": "rgba(0, 0, 0, 0.12) 0px 12px 30px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"}, {"box-shadow": "rgba(0, 0, 0, 0.1) 0px 12px 30px 0px"}, "X5"),
+            ({"box-shadow": "rgba(0, 0, 0, 0.3) 0px 30px 80px 0px"}, {"box-shadow": "rgba(0, 0, 0, 0.1) 0px 12px 30px 0px"}, None),
+        ]
+        for before, after, expected in cases:
+            b, a = self.pair(before, after)
+            r = compare.compare_screen("x", b, a, m, 1.0)
+            got = r["approved"][0]["decision"] if r["approved"] else None
+            self.assertEqual((got, len(r["unapproved"])), (expected, 0 if expected else 1), (before, after))
+        # `to` on a generated colour decision replaces its survivor (the owner picked another value)
+        gen = {"decisions": [{"id": "C2", "area": "color", "survivor": "rgb(107, 114, 128)", "members": [{"value": "rgb(113, 113, 122)"}], "to": "#111112", "approved": True}]}
+        self.assertEqual(compare.Mapping(gen, False).color_ok("rgb(113, 113, 122)", "rgb(17, 17, 18)"), "C2")
+
+    def test_unreadable_decisions_warn_instead_of_crashing(self):
+        # each of these crashed compare.py (KeyError 'cluster', KeyError 'from') or passed silently
+        bad = {"groups": [{"id": "G1", "decisions": ["A9"]}, "junk"], "decisions": [
+            {"id": "A9", "area": "contrast", "to": "#1111129e", "members": [{"value": "#6b6a66"}], "approved": True},  # no cluster: fine
+            {"id": "R9", "area": "radius", "to": 32, "approved": True},  # no from
+            {"id": "S9", "area": "shadow", "approved": True},
+            {"id": "T9", "area": "font_size", "from": "big", "to": 14, "approved": True},
+            {"id": "C9", "area": "color", "title": "new grey scale", "approved": True},
+            {"id": "M9", "area": "motion", "from": "200ms", "to": "150ms", "approved": True},
+            {"area": "radius", "from": 6, "to": 8, "approved": True},  # no id
+            {"id": "F9", "area": "font_family", "approved": True},  # nothing to map: not a warning
+            {"id": "B9", "area": "button", "approved": True},
+            "not a decision", None,
+        ]}
+        m = compare.Mapping(bad, False)
+        self.assertEqual(m.color_ok("rgb(107, 106, 102)", "rgba(17, 17, 18, 0.62)"), "A9")
+        self.assertEqual(m.length_ok("radius", "6px", "8px"), "decision-7")
+        text = "\n".join(m.warnings)
+        for did in ("R9 skipped", "S9 skipped", "T9 skipped", "C9 skipped", "M9 skipped", "decision-7 has no id", "decision 10 is not an object", "decision 11 is not an object"):
+            self.assertIn(did, text)
+        self.assertNotIn("F9", text)
+        self.assertNotIn("B9", text)
+        self.assertNotIn("A9", text)
+        for junk in (None, [], {"decisions": None, "groups": None}, {"decisions": [{"id": "Z", "area": None, "approved": True, "members": None, "variants": None}]}):
+            compare.Mapping(junk, True)  # never raises
+        # the CLI reports them and still gives a verdict; an unreadable approval approves nothing
+        out = os.path.join(self.tmp, "hand")
+        os.makedirs(out)
+        with open(os.path.join(out, "proposals.json"), "w") as fh:
+            json.dump(bad, fh)
+        after = os.path.join(out, "after")
+        shutil.copytree(self.snaps, after)
+        with open(os.path.join(after, "tasks__1280.json")) as fh:
+            tasks = json.load(fh)
+        tasks["styles"][3]["border-radius"] = "32px"  # the change R9 meant to approve
+        with open(os.path.join(after, "tasks__1280.json"), "w") as fh:
+            json.dump(tasks, fh)
+        rc = compare.main([self.snaps, after, "--mapping", os.path.join(out, "proposals.json"), "--out", os.path.join(out, "c.md")])
+        self.assertEqual(rc, 1)
+        with open(os.path.join(out, "c.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## Decisions not understood (8)", md)
+        self.assertIn("R9 skipped: a radius decision needs `from` and `to`", md)
+        self.assertEqual(compare.main([self.snaps, after, "--mapping", os.path.join(out, "missing.json")]), 2)
+
+    def test_shadow_spellings_compare_equal(self):
+        n = compare.norm_shadow
+        self.assertEqual(n("0 12px 30px rgb(0 0 0 / 0.1)"), n("rgba(0, 0, 0, 0.1) 0px 12px 30px 0px"))
+        self.assertEqual(n("#0000001a 0px 12px 30px 0px"), "#0000001a 0px 12px 30px 0px")  # what analyze.py writes
+        self.assertEqual(n("inset 0 1px 0 #fff"), n("rgb(255, 255, 255) 0px 1px 0px 0px inset"))
+        self.assertEqual(n("rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0.05) 0px 1px 2px 0px"), n("0 1px 2px rgb(0 0 0 / 0.05)"))
+        self.assertEqual(n("none"), n(""))
+        self.assertNotEqual(n("0 12px 30px rgb(0 0 0 / 0.1)"), n("0 12px 30px rgb(0 0 0 / 0.2)"))
+        self.assertEqual(n("var(--shadow-card)"), "var(--shadow-card)")
+
+    def test_two_baselines_and_unstable_elements(self):
+        # two measurements of unchanged code must compare equal; what differs anyway can be recorded and left out
+        again = os.path.join(self.tmp, "again")
+        shutil.copytree(self.snaps, again)
+        self.assertEqual(compare.main([self.snaps, again, "--out", os.path.join(self.tmp, "c.md")]), 0)
+        with open(os.path.join(again, "home__1280.json")) as fh:
+            home = json.load(fh)
+        home["styles"].append(dict(home["styles"][2], opacity="0.37"))  # caught mid-animation
+        home["elements"][2]["s"] = len(home["styles"]) - 1
+        home["elements"][5]["r"] = [64, 231, 200, 24]  # pushed down by an animated bar
+        home["elements"][3]["pos"], home["elements"][4]["ah"] = "fixed", True  # element facts, not styles: never compared
+        home["reducedMotion"] = True
+        with open(os.path.join(again, "home__1280.json"), "w") as fh:
+            json.dump(home, fh)
+        with open(os.path.join(self.snaps, "home__1280.json")) as fh:
+            first = json.load(fh)
+        first["reducedMotion"] = False
+        with open(os.path.join(self.snaps, "home__1280.json"), "w") as fh:
+            json.dump(first, fh)
+        unstable = os.path.join(self.tmp, "unstable.json")
+        self.assertEqual(compare.main([self.snaps, again, "--out", os.path.join(self.tmp, "c.md"), "--write-unstable", unstable]), 1)
+        with open(unstable) as fh:
+            self.assertEqual(json.load(fh), {"home__1280.json": ["body > div > h3", "body > p"]})
+        with open(os.path.join(self.tmp, "c.md"), encoding="utf-8") as fh:
+            self.assertIn("different motion settings", fh.read())
+        self.assertEqual(compare.main([self.snaps, again, "--out", os.path.join(self.tmp, "c.md"), "--ignore", unstable]), 0)
+        with open(os.path.join(self.tmp, "c.md"), encoding="utf-8") as fh:
+            self.assertIn("Not checked: 2 elements listed as unstable", fh.read())
+        # a real change elsewhere still fails with the ignore list in place
+        home["styles"][1]["font-size"] = "32px"
+        with open(os.path.join(again, "home__1280.json"), "w") as fh:
+            json.dump(home, fh)
+        self.assertEqual(compare.main([self.snaps, again, "--out", os.path.join(self.tmp, "c.md"), "--ignore", unstable]), 1)
+
+    def test_steps_file_is_checked_before_any_browser(self):
+        good = {"screens": [
+            {"name": "signed-in", "steps": [{"setCookie": {"name": "dev_user", "value": "maya"}}, {"goto": "/edit"}, {"wait": "main"}, {"snapshot": "edit"}]},
+            {"name": "delete-dialog", "viewport": ["1280x800", "390x844"], "steps": [{"goto": "/settings"}, {"click": {"text": "Delete my shape"}}, {"wait": "[role=dialog]"}, {"snapshot": {"label": "settings-delete", "filter": "dialog", "fullPage": False}}, {"press": "Escape"}]},
+            {"name": "step-2", "viewport": "390x844", "steps": [{"goto": "/create"}, {"type": {"selector": "input[name=name]", "text": "Maya"}}, {"click": "button[type=submit]"}, {"hover": {"text": "Skip"}}, {"wait": 300}, {"snapshot": "create-step-2"}]},
+        ]}
+        path = os.path.join(self.tmp, "screens.json")
+        with open(path, "w") as fh:
+            json.dump(good, fh)
+        run = lambda: subprocess.run(["node", os.path.join(HERE, "snapshot.mjs"), "--steps", path, "--check"], capture_output=True, text=True, cwd=self.tmp)  # noqa: E731
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("delete-dialog at 1280x800, 390x844", r.stdout)
+        self.assertIn('2. click {"text":"Delete my shape"}', r.stdout)
+        self.assertIn("3 screens, 3 snapshots per viewport: the file is valid", r.stdout)
+        bad = {"screens": [
+            {"name": "a", "steps": [{"click": "button"}, {"goto": "/"}, {"tap": "x"}, {"snapshot": "same"}, {"snapshot": "same"}]},
+            {"name": "b", "viewport": "wide", "steps": [{"goto": "/"}, {"type": {"selector": "input"}}, {"wait": None}, {"click": {}}, {"goto": "/x", "snapshot": "two"}]},
+            {"name": "c", "steps": []},
+        ]}
+        with open(path, "w") as fh:
+            json.dump(bad, fh)
+        r = run()
+        self.assertEqual(r.returncode, 1)
+        for msg in ('screen 1 (a), step 1: "click" before any "goto"', "screen 1 (a), step 3: needs exactly one of", 'the label "same" is used twice', 'screen 2 (b): "viewport" must be "WxH"',
+                    '"type" takes { "selector"', '"wait" takes milliseconds or a CSS selector', '"click" takes a CSS selector or { "text"', "screen 2 (b), step 5: needs exactly one of", 'screen 2 (b): has no "snapshot" step', 'screen 3 (c): needs "steps"'):
+            self.assertIn(msg, r.stderr)
+        with open(path, "w") as fh:
+            fh.write("{ not json")
+        self.assertEqual(run().returncode, 1)
 
     def test_scripts_run_from_anywhere(self):
         env = dict(os.environ)

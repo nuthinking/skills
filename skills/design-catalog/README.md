@@ -57,18 +57,20 @@ All dependency-free (Python 3 standard library, Node built-ins) and runnable fro
 | `scan_source.py` | Stack, routes, components with usage counts, every colour/spacing/radius/shadow/type value with locations, existing tokens, drift signals, and component candidates (CSS component classes and their hand copies, primitives written out in several files, headless primitives assembled by hand). JSON plus a Markdown summary. |
 | `collect-styles.js` | Evaluated in a page: every visible element with computed styles, box, text, classes and React component names. Posts to the receiver or returns JSON. |
 | `receive.mjs` | Local receiver that writes posted snapshots to files, for agents that drive a browser themselves. |
-| `snapshot.mjs` | Drives Playwright or Puppeteer when the project already has one; never installs anything. `--open path::selector` also snapshots an opened dialog. |
+| `snapshot.mjs` | Drives Playwright or Puppeteer when the project already has one; never installs anything. Emulates reduced motion by default. `--steps screens.json` reaches screens behind clicks, typing or a dev cookie (opened dialogs, later form steps, signed-in pages) the same way on every run; `--open path::selector` is the short form for one dialog. |
 | `analyze.py` | Snapshots (+ scan) to grouped decisions, ending with the shared-components group: `summary.md`, `proposals.json`, optional `report.html`, and `drift.md` against declared tokens. |
-| `compare.py` | Before/after snapshots to a pass/fail report: approved changes, unapproved changes, layout changes, added/removed elements. |
+| `compare.py` | Before/after snapshots to a pass/fail report: approved changes, unapproved changes, layout changes, added/removed elements. Reads decisions added by hand (`area`, `from`, `to`, `approved`, `note`), warns about ones it cannot read instead of failing, and can record and leave out elements that differ between two runs of unchanged code. |
 | `dc_colors.py`, `tailwind_palette.py` | Colour parsing for every CSS syntax a computed style can return, OKLab distances, Tailwind v3/v4 palette matching. |
 
 ## Testing
 
-`python3 skills/design-catalog/scripts/test_scripts.py` runs unit tests on synthetic snapshots and a tiny fake project. For a realistic run, use a deliberately drifted app: a Next.js + Tailwind v4 task manager with planted inconsistencies (four grey families, three button and card implementations, off-grid spacing, off-scale type sizes, three badge styles) was used to develop the skill; `DRIFT.md` in that fixture lists what was planted so the extraction's findings can be checked against it.
+`python3 skills/design-catalog/scripts/test_scripts.py` runs unit tests on synthetic snapshots and a tiny fake project. They need no browser, so `collect-styles.js` and the step runner in `snapshot.mjs` are only syntax-checked there (the steps file format is validated through `--check`); after changing either, run `snapshot.mjs --steps` twice against a page with a looping animation, a dialog and a fixed bar, and confirm `compare.py` passes between the two runs. For a realistic run, use a deliberately drifted app: a Next.js + Tailwind v4 task manager with planted inconsistencies (four grey families, three button and card implementations, off-grid spacing, off-scale type sizes, three badge styles) was used to develop the skill; `DRIFT.md` in that fixture lists what was planted so the extraction's findings can be checked against it.
 
 ## Limitations
 
-- Snapshots capture the resting state; hover, focus and open overlays are captured only when triggered with a filter, or checked by eye.
+- Snapshots capture the resting state; hover, focus and open overlays are captured only when triggered (a steps file for `snapshot.mjs`, or by hand with a filter), or checked by eye.
+- CSS animations and transitions are settled before measuring; motion driven by script is only still when the app honours `prefers-reduced-motion`.
+- Components are suggested, not imposed: the owner chooses which to make. Component names and props are not decided by the scripts: they report what the uses share and where they differ, and the agent settles the API with the owner. The containers left out as "not cards" are guesses from padding, position and nesting, to confirm against the screens.
 - Component names in snapshots come from React dev builds; production builds and server components give fewer names, and the class strings are used instead.
 - Pseudo-elements and `::placeholder` styling are not measured.
 - Contrast is checked against an element's own and its ancestors' backgrounds. Text over images or gradients, or positioned over a sibling, is counted as not checked; the check covers WCAG AA for the resting state, not a full accessibility audit.
