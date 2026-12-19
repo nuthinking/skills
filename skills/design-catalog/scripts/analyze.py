@@ -36,6 +36,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dc_colors as C  # noqa: E402
+from scan_source import api_line, paint_classes  # noqa: E402
 
 try:
     from tailwind_palette import V3, V4, V4_THEME_VARS
@@ -972,7 +973,21 @@ def sig_style(st: dict, keys: tuple[str, ...], height: float | None = None) -> d
 
 BUTTON_KEYS = ("background-color", "color", "border-width", "border-color", "border-radius", "font-size", "font-weight", "padding-top", "padding-right", "padding-bottom", "padding-left", "box-shadow", "text-transform", "letter-spacing")
 INPUT_KEYS = ("background-color", "color", "border-width", "border-color", "border-radius", "font-size", "padding-left", "padding-right", "padding-top", "padding-bottom", "box-shadow")
-CARD_KEYS = ("background-color", "border-width", "border-color", "border-radius", "box-shadow", "padding-top", "padding-right", "padding-bottom", "padding-left")
+# a card's look is what paints it: fill, border and shadow. Padding and radius are recorded next to it, not in
+# it, because they usually differ per use and stay at the call site
+CARD_KEYS = ("background-color", "border-width", "border-color", "box-shadow")
+CARD_SKIP_TAGS = ("button", "a", "input", "nav", "header", "footer", "body", "html", "main", "ul", "table", "tr", "td", "th", "svg", "img", "select", "textarea", "label", "form", "p", "span", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code")
+# why a rounded container is probably not a card: the same reasons scan_source.py gives from the classes
+CARD_LEFT_OUT = {
+    "bar": ("fixed bar", "fixed or sticky: a bar or overlay, not a card"),
+    "decorative": ("decoration", "decorative (aria-hidden): part of an illustration"),
+    "overlay": ("overlay", "positioned over the page (absolute): a menu, popover or illustration piece"),
+    "frame": ("frame", "no padding of its own, or it centres one thing: a frame around media, an illustration, a list or a table"),
+    "row": ("row", "control-sized (fixed height or tight padding): a row or inline box"),
+    "section": ("layout section", "spans the page: a layout section"),
+    "nested": ("illustration piece", "inside a frame or decoration: a piece of an illustration"),
+    "one-off": ("one-off", "one of a kind: stays as written"),
+}
 BADGE_KEYS = ("border-radius", "font-size", "font-weight", "padding-top", "padding-right", "padding-bottom", "padding-left", "text-transform", "letter-spacing", "border-width")
 DIALOG_KEYS = ("background-color", "border-width", "border-color", "border-radius", "box-shadow", "padding-top", "padding-right", "padding-bottom", "padding-left")
 
@@ -1015,18 +1030,6 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
                 sig = sig_style(st, keys, h)
                 sig["height"] = f"{round(h)}px" if tag != "textarea" else "auto"
                 family = tag
-            elif kind == "card":
-                if tag in ("button", "a", "input", "nav", "header", "footer", "body", "html", "main", "ul", "ol", "li", "table", "tr", "td", "th", "svg", "img", "select", "textarea") or is_dialog(e):
-                    continue
-                bg = C.parse(st.get("background-color", ""))
-                has_border = bool(st.get("border-width") and px(st["border-width"]))
-                has_shadow = bool(st.get("box-shadow"))
-                radius = px(st.get("border-radius", "0px").split()[0]) or 0
-                if not bg or bg[3] < 0.05 or not (has_border or has_shadow) or radius < 4 or w < 180 or h < 56 or len(sc.children.get(e["i"], [])) < 2:
-                    continue
-                keys = CARD_KEYS
-                sig = sig_style(st, keys, h)
-                family = "card"
             elif kind == "badge":
                 if tag in ("button", "a", "input", "select", "textarea", "svg") or not e.get("txt"):
                     continue
@@ -1077,6 +1080,139 @@ def collect_signatures(screens: list[Screen], kind: str) -> list[dict]:
     return out
 
 
+def source_index(scan: dict | None) -> list[tuple[frozenset, tuple[str, str]]]:
+    """Class strings of the rounded containers the scan found, to point a measured container at its source
+    line and at the paint classes the code writes for it."""
+    out = []
+    for c in (scan or {}).get("component_candidates") or []:
+        for src in c.get("sources", []):
+            for x in src.get("containers", []) if src.get("type") == "inline" else []:
+                out.append((frozenset(x["classes"].split()), (f"{x['file']}:{x['line']}", x.get("paint") or "")))
+    return out
+
+
+def source_of(cls: str, index: list[tuple[frozenset, tuple[str, str]]]) -> tuple[str | None, str | None]:
+    """(file:line, paint classes) of the scanned container written with these classes, or (None, None)."""
+    toks = frozenset((cls or "").split())
+    best = (0.0, (None, None))
+    for other, found in index if toks else []:
+        j = len(toks & other) / len(toks | other)
+        if j > best[0]:
+            best = (j, found)
+    return best[1] if best[0] >= 0.8 else (None, None)
+
+
+def collect_cards(screens: list[Screen], scan: dict | None = None) -> tuple[list[dict], list[dict]]:
+    """Every rounded container that paints something (a fill that shows, a border or a shadow), sorted into
+    the ones that read as cards, grouped by what paints them as measured, and the ones that are probably
+    something else, each with the reason. A group is called by the paint classes the code writes for it
+    (`bg-panel`, `border border-line`) when the scan found its source, by its measured values otherwise:
+    nothing is named here. The reasons are guesses from position, padding and nesting; the agent confirms."""
+    index = source_index(scan)
+    groups: dict[str, dict] = {}
+    left: dict[str, dict] = {}  # one entry per container, however many screens and viewports show it
+    kept_keys = set()
+
+    def key_of(sc, e):
+        # the same container on another screen or viewport: same source line and classes
+        return f"{source_of(e.get('cls', ''), index)[0] or ''}|{e.get('cls') or sc.name + ' ' + e.get('sel', '')}"
+
+    # what spans the page on a wide viewport is a layout section. On a phone every card spans the page, so
+    # the wide measurement decides for the narrow ones too.
+    spans = set()
+    for sc in screens:
+        vw = (sc.viewport or {}).get("width") or 0
+        if vw >= 900:
+            spans |= {key_of(sc, e) for e in sc.elements if (e.get("r") or [0, 0, 0, 0])[2] >= 0.9 * vw and sc.style(e).get("border-radius")}
+    for sc in screens:
+        inside: dict[int, str] = {}  # element -> the frame or decoration it sits in
+        for e in sc.elements:
+            if e.get("p", -1) in inside:
+                inside[e["i"]] = inside[e["p"]]
+            st = sc.style(e)
+            w, h = (e.get("r") or [0, 0, 0, 0])[2:4]
+            if e.get("t") in CARD_SKIP_TAGS or is_dialog(e) or is_buttonish(sc, e, st):
+                continue
+            bg = C.parse(st.get("background-color", ""))
+            fill = bool(bg and bg[3] >= 0.05)
+            border = bool(st.get("border-width") and px(st["border-width"]))
+            shadow = bool(st.get("box-shadow"))
+            radius = px(st.get("border-radius", "0px").split()[0]) or 0
+            if not (fill or border or shadow) or radius < 4 or w < 120 or h < 56 or radius_label(st.get("border-radius"), h) == "full":
+                continue
+            if fill and not (border or shadow):
+                # a fill only counts when it shows against what is behind it
+                parent = sc.elements[e["p"]] if 0 <= e.get("p", -1) < len(sc.elements) else None
+                behind = sc.backdrop(parent)[0] if parent else sc.canvas
+                if behind and C.delta(C.over(bg, behind) if bg[3] < 0.999 else bg, behind) < 0.01:
+                    continue
+            key = key_of(sc, e)
+            kids = len(sc.children.get(e["i"], []))
+            pads = [st.get(f"padding-{side}") or "0px" for side in ("top", "right", "bottom", "left")]
+            padded = any(px(v) for v in pads)
+            centred = st.get("align-items") == "center" and st.get("justify-content") == "center"
+            reason = None
+            if e["i"] in inside:
+                reason = "nested"
+            elif e.get("pos") in ("fixed", "sticky"):
+                reason = "bar"
+            elif e.get("ah"):
+                reason = "decorative"
+            elif e.get("pos") == "absolute":
+                reason = "overlay"
+            elif not padded or (kids == 1 and (centred or "aspect-" in e.get("cls", ""))):
+                reason = "frame"  # a card that wraps one form or one list keeps its padding and does not centre it
+            elif key in spans:
+                reason = "section"
+            sample = sample_of(sc, e)
+            sample["size"] = f"{round(w)}×{round(h)}"
+            src, paint = source_of(e.get("cls", ""), index)
+            # no source line found (the container lives in a component the scan treats as library): the
+            # element's own classes still say what the code writes for it
+            paint = paint or paint_classes((e.get("cls") or "").split())
+            if src:
+                sample["source"] = src
+            if reason:
+                if reason in ("frame", "decorative"):
+                    inside[e["i"]] = reason
+                left.setdefault(key, {"reason": reason, **sample, "screens": []})["screens"].append(sc.name)
+                continue
+            kept_keys.add(key)
+            sig = sig_style(st, CARD_KEYS, h)
+            g = groups.setdefault(json.dumps(sig, sort_keys=True), {"signature": sig, "family": None, "written": Counter(), "radii": Counter(), "count": 0, "screens": set(), "samples": [], "components": Counter(), "classes": Counter(), "texts": [], "style": st, "colors": Counter(), "widths": Counter(), "paddings": Counter(), "sources": set(), "containers": set()})
+            g["containers"].add(key)
+            g["radii"][st.get("border-radius") or "0px"] += 1
+            if paint:
+                g["written"][paint] += 1
+            g["count"] += 1
+            g["screens"].add(sc.name)
+            g["paddings"][" ".join(pads[:1] if len(set(pads)) == 1 else pads[:2] if pads[0] == pads[2] and pads[1] == pads[3] else pads)] += 1
+            for name in (e.get("rc") or [])[:1] + ([e["dc"]] if e.get("dc") else []):
+                g["components"][name] += 1
+            if e.get("cls"):
+                g["classes"][e["cls"][:160]] += 1
+            if src:
+                g["sources"].add(src)
+            if len(g["samples"]) < SAMPLE_LIMIT:
+                g["samples"].append(sample)
+    out = []
+    for g in groups.values():
+        g["screens"] = sorted(g["screens"])
+        g["components"] = dict(g["components"].most_common(4))
+        g["classes"] = [c for c, _ in g["classes"].most_common(3)]
+        g["colors"], g["widths"] = [], {}
+        g["paddings"] = dict(g["paddings"].most_common())
+        g["radii"] = dict(g["radii"].most_common())
+        # the look is called what the code calls it; without a source line, by what was measured
+        g["family"] = g.pop("written").most_common(1)[0][0] if g["written"] else describe_sig("card", sig)
+        g["sources"] = sorted(g["sources"])
+        g["containers"] = sorted(g["containers"])
+        out.append(g)
+    out.sort(key=lambda g: -g["count"])
+    # a container that reads as a card on one screen is a card; it is not also left out on another
+    return out, [x for k, x in left.items() if k not in kept_keys]
+
+
 def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: dict[str, str]) -> list[dict]:
     """Group signatures into families (same background colour for buttons, same tag for inputs) and
     propose one survivor per family."""
@@ -1095,10 +1231,20 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
         n += 1
         top = items[0]
         label = {"button": "button", "input": "input", "card": "card", "badge": "badge", "dialog": "dialog"}[kind]
-        fam_label = (fam if fam in ("switch", "icon") else f"{fam} {label}") if kind == "button" else f"{fam}" if kind == "input" else label
+        fam_label = (fam if fam in ("switch", "icon") else f"{fam} {label}") if kind == "button" else f"{fam}" if kind == "input" else f"card `{fam}`" if kind == "card" else label
         if fam == "icon":
             fam_label = "icon button"
-        if len(items) > 1:
+        pad_note = ""
+        if kind == "card":
+            for word, k in (("Padding", "paddings"), ("Radius", "radii")):
+                vals = sorted({p for g in items for p in g.get(k, {})})
+                pad_note += f" {word} is {vals[0]} on all of them." if len(vals) == 1 else f" {word} differs ({', '.join(vals[:5])}): it stays where each card is used." if vals else ""
+        if kind == "card" and len(items) > 1 and len({c for g in items for c in g.get("containers", [])}) == 1:
+            # one container that changes with the viewport (a responsive radius or padding): nothing to merge
+            action = "keep"
+            title = f"{fam_label}: one container, measured at several sizes"
+            proposal = f"Keep as is: the same container looks different per viewport ({'; '.join(describe_sig(kind, g['signature']) + ' on ' + ', '.join(g['screens']) for g in items)}). That is responsive design, not drift."
+        elif len(items) > 1:
             action = "merge"
             title = f"{fam_label}: {len(items)} variants that should probably be one"
             proposal = f"Make every {fam_label} look like variant 1 ({describe_sig(kind, top['signature'])}, {top['count']}× on {', '.join(top['screens'])}); " + "; ".join(f"variant {i + 2} ({describe_sig(kind, g['signature'])}, {g['count']}× on {', '.join(g['screens'])})" for i, g in enumerate(items[1:])) + " follow it. Counts include repeats inside lists; variant 1 is the one seen on most screens."
@@ -1106,6 +1252,7 @@ def family_decisions(kind: str, prefix: str, groups: list[dict], color_names: di
             action = "keep"
             title = f"{fam_label}: one consistent look"
             proposal = f"Keep as is ({describe_sig(kind, top['signature'])}, {top['count']}× on {', '.join(top['screens'])})."
+        proposal += pad_note
         decisions.append({
             "id": f"{prefix}{n}", "area": kind, "action": action, "title": title, "proposal": proposal, "family": fam,
             "survivor": {k: v for k, v in top.items() if k not in ("style",)},
@@ -1175,8 +1322,8 @@ def render_style(st: dict, kind: str) -> str:
 
 # ------------------------------------------------------------------ shared components (the library)
 
-LIB_NAMES = {"button": "Button", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
-MEASURED_AREA = {"button": "button", "input": "input", "textarea": "input", "select": "input", "card": "card", "badge": "badge", "dialog": "dialog"}
+LIB_NAMES = {"button": "Button", "icon-button": "IconButton", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
+MEASURED_AREA = {"button": "button", "icon-button": "button", "input": "input", "textarea": "input", "select": "input", "card": "card", "badge": "badge", "dialog": "dialog"}
 
 
 def library_place(scan: dict | None) -> dict:
@@ -1238,7 +1385,77 @@ def short_evidence(c: dict) -> str:
     return ", ".join(bits)
 
 
-def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dict], dict]:
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word[:-1]}ies" if re.search(r"[^aeiou]y$", word) else f"{n} {word}es" if word.endswith("x") else f"{n} {word}s"
+
+
+def card_question(c: dict, measured: list[dict], left: list[dict], target: str, has_variants: list[str] | None = None) -> dict:
+    """The Card item as one question the owner can answer: the looks the code already writes for its cards,
+    and the rounded containers that stay as they are, with why. Built from the measured looks, with the
+    scan's for screens not measured. The looks are the app's own: called by their classes, never named here."""
+    looks: dict[str, dict] = {}
+    blank = lambda look, did: {"look": look, "measured": None, "count": 0, "containers": set(), "written": 0, "screens": set(), "variants": 0, "paddings": set(), "radii": set(), "decision": did, "sources": set(), "samples": []}  # noqa: E731
+    for d in measured:
+        t = looks.setdefault(d["family"], blank(d["family"], d["id"]))
+        t["measured"] = describe_sig("card", d["survivor"]["signature"])
+        for v in d["variants"]:
+            t["count"] += v["count"]
+            t["variants"] += 1
+            t["screens"] |= set(v["screens"])
+            t["paddings"] |= set(v.get("paddings", {}))
+            t["radii"] |= set(v.get("radii", {}))
+            t["sources"] |= set(v.get("sources", []))
+            t["containers"] |= set(v.get("containers", []))
+            t["samples"] += v["samples"][:2]
+    out_left = [dict(x) for x in left]
+    # what was measured wins over what the classes suggest: the screens show nesting and size, the source does not
+    seen = {x["source"] for x in out_left if x.get("source")} | {loc for t in looks.values() for loc in t["sources"]}
+    src = next((x for x in c.get("sources", []) if x.get("type") == "inline" and x.get("paints")), None)
+    for x in (src or {}).get("paints", []):
+        locs = [loc for loc in x["locations"] if loc not in {y["source"] for y in out_left if y.get("source")}]
+        if not locs:
+            continue
+        t = looks.setdefault(x["paint"], blank(x["paint"], None))
+        t["written"] = len(locs)
+        t["sources"] |= set(locs)
+        if not t["count"]:
+            t["paddings"] |= set(x["paddings"])
+            t["radii"] |= set(x["radii"])
+    for x in (src or {}).get("left_out", []):
+        out_left += [{"reason": x["reason"], "source": loc, "classes": x["classes"]} for loc in x["locations"] if loc not in seen]
+    kept = []
+    for t in looks.values():
+        distinct = max(len(t.pop("containers")), t["written"])
+        for k in ("screens", "paddings", "radii"):
+            t[k] = sorted(t[k])
+        t["sources"], t["samples"] = sorted(t["sources"])[:12], t["samples"][:4]
+        # written once but drawn several times on a screen (a project card in a grid) is a look in use, not a one-off
+        if distinct < 2 and t["count"] <= len(t["screens"]):
+            # one container, however often it was measured: not a shared look, a one-off that keeps its classes
+            out_left.append({"reason": "one-off", **(t["samples"][0] if t["samples"] else {"classes": t["look"]}), **({"source": t["sources"][0]} if t["sources"] else {})})
+        else:
+            kept.append(t)
+    kept.sort(key=lambda t: -max(t["count"], t["written"]))
+    by_reason = Counter(x["reason"] for x in out_left)
+    names = " | ".join(f"`{t['look']}`" for t in kept)
+    stay = sum(by_reason.values())
+    reasons = ", ".join(plural(n, CARD_LEFT_OUT[r][0]) for r, n in by_reason.most_common())
+    varies = [w for w, k in (("padding", "paddings"), ("radius", "radii")) if len({v for t in kept for v in t[k]}) > 1]
+    at_call_site = f"{' and '.join(varies)} set where each is used" if varies and kept else ""
+    short = (f"{len(kept)} looks as the code writes them: {names}" if len(kept) > 1 else f"one look: {names}" if kept else "no repeated card look") + (f"; {stay} other rounded container{'s' if stay != 1 else ''} stay as they are" if stay else "")
+    question = (f"Card in the {len(kept)} looks the code already writes: {names}" if len(kept) > 1 else f"Card, one look ({names})" if kept else "No card look repeats; leave the containers as they are") \
+        + (f", {at_call_site}" if at_call_site else "") \
+        + (f"; these {stay} stay as they are ({reasons})" if stay else "") + "?"
+    detail = lambda t: (f"`{t['look']}` (" + (f"{t['measured']}, {t['count']}× measured" + (f", {t['variants']} measured versions to settle in {t['decision']}" if t["variants"] > 1 else "") if t["count"] else f"{t['written']}× in source, not measured") + ")")  # noqa: E731
+    proposal = (f"{'Extend' if c.get('existing') else 'Create'} Card in {target} with " + ("one variant per look the code already writes: " if len(kept) > 1 else "the one look the code writes: ") + "; ".join(detail(t) for t in kept)
+                + ". Each keeps today's classes, so nothing moves"
+                + (f"; {' and '.join(varies)} differ{'s' if len(varies) == 1 else ''} between uses, so {'they stay' if len(varies) > 1 else 'it stays'} in `className` where the card is used" if varies else "") + "."
+                + (f" It already has variants ({', '.join(has_variants)}): map the looks onto those and add only what is missing." if has_variants else " The variant prop and its names are the app's to give: its token names, or the owner's words; none are invented here." if len(kept) > 1 else "")
+                + (f" Left as they are, not cards: {reasons}." if stay else "")) if kept else "No card look appears twice, so there is nothing to share yet. The rounded containers found stay as they are: " + reasons + "."
+    return {"looks": kept, "left_out": out_left, "left_out_counts": dict(by_reason), "question": question, "short": short, "proposal": proposal}
+
+
+def library_decisions(scan: dict | None, comp_dec: list[dict], cards_left: list[dict] | None = None) -> tuple[list[dict], dict]:
     """One decision per primitive the app rebuilds instead of using a component: the scan's candidates (CSS
     component classes, repeated markup, hand-assembled headless primitives, second components) plus measured
     families that have no component. The default answer is yes even when every copy looks the same."""
@@ -1273,20 +1490,27 @@ def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dic
     decisions = []
     for i, c in enumerate(cands, 1):
         area = MEASURED_AREA.get(c["kind"])
-        measured = [d for d in measured_by_area.get(area, []) if area != "input" or d["family"] == c["kind"]]
+        # an icon button is measured as the button family "icon"; Button is every other button family
+        measured = [d for d in measured_by_area.get(area, []) if (area != "input" or d["family"] == c["kind"]) and (area != "button" or (d["family"] == "icon") == (c["kind"] == "icon-button"))]
         looks = [dict(v, render=css) for d in measured for v, css in zip(d["variants"], d["render"])]
         top = max(looks, key=lambda v: (len(v["screens"]), v["count"]), default=None)
         name = c["name"]
         file_name = (name if place["pascal_files"] else re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()) + place["ext"]
         target = c["existing"]["file"] if c.get("existing") and c["existing"].get("file") else f"{place['folder']}/{file_name}"
+        if c["kind"] == "repeated":
+            target = f"{place['folder']}/"  # the code has no word for it, so no file name is suggested
         # a class the library is built on stays; one the new component replaces goes once unused
         classes = [s["class"] for s in c.get("sources", []) if s["type"] == "css-class" and not s.get("implemented_in")]
         look = f"today's most-used look ({describe_sig(area or 'card', top['signature'])}, {top['count']}× on {len(top['screens'])} screen{'s' if len(top['screens']) != 1 else ''})" if top else "today's most-used look"
+        leave = " Leaving them as written is a valid answer."
         if c["action"] == "adopt":
-            proposal = f"Use {name} from {target} everywhere: move the {c['uses']} places that rebuild it onto it, adding a variant only for a look it cannot express yet."
+            proposal = f"The app already has {name} in {target}. Suggested: move the {c['uses']} places that rebuild it onto it, adding a variant only for a look it cannot express yet." + leave
+        elif c["kind"] == "repeated":
+            proposal = f"Suggested: share it as one component in {target}, built from today's classes so nothing on screen moves, if the owner sees it as one thing. What it is, what it is called and what props it takes are theirs to say; the code has no name for it." + leave
         else:
             vs = [v for v in c.get("variants", []) if v != "default"]
-            proposal = f"Create {name} in {target}, built from {look} so nothing on screen moves" + (f", with variants for {', '.join(vs)}" if vs else "") + (f" and sizes {', '.join(c['sizes'])}" if c.get("sizes") else "") + f"; move the {c['uses']} uses onto it, one screen at a time."
+            words = [w for w in c.get("app_words", []) if w != name]
+            proposal = f"Suggested: one shared component in {target}, built from {look} so nothing on screen moves" + (f", with the variants the code already has ({', '.join(vs)})" if vs else "") + (f" and its sizes ({', '.join(c['sizes'])})" if c.get("sizes") else "") + f"; the {c['uses']} uses would move onto it, one screen at a time. \"{name}\" is a working name" + (f" (the code calls it {', '.join(words)})" if words else "") + ": its name and props are settled with the owner." + leave
         if classes:
             proposal += f" Retire .{', .'.join(classes)} once nothing uses {'them' if len(classes) > 1 else 'it'}."
         if c.get("copies"):
@@ -1294,11 +1518,23 @@ def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dic
             proposal += f" The hand copy{' with ' + ', '.join(hint) if hint else ''} becomes a variant, after you confirm it is one."
         if measured and any(d["action"] == "merge" for d in measured):
             proposal += f" Which look survives is decided in {', '.join(d['id'] for d in measured if d['action'] == 'merge')}."
+        if c["kind"] == "icon-button" and c["action"] == "create":
+            proposal = f"The icon-only buttons are a look of their own, not copies of the labelled button. Whether they become a component in {target}, a size of the app's Button, or stay as written is the owner's call; if shared, built from today's classes so nothing moves ({c['uses']} uses)."
+        extra = {}
+        if c["kind"] == "card":
+            # several looks are not drift to merge into one: the code writes them, and some containers are not cards
+            comp = next((x for x in (scan or {}).get("components", []) if c.get("existing") and x["file"] == c["existing"].get("file") and x["name"] == c["existing"].get("name")), None)
+            extra = card_question(c, measured, cards_left or [], target, (comp or {}).get("variants") or None)
+            proposal = extra.pop("proposal") + (" The containers written in those looks would move onto it, one screen at a time; the left-out ones would not." if extra["looks"] else "")
+        api = next((x["api"] for x in c.get("sources", []) if x.get("type") == "inline" and x.get("api")), None)
+        if api:
+            extra["api"] = api
         decisions.append({
+            **extra,
             "id": f"U{i}", "area": "component", "kind": c["kind"], "action": c["action"], "name": name, "title": name,
-            "evidence": c.get("evidence") or name, "short": short_evidence(c), "proposal": proposal, "target": target,
+            "evidence": c.get("evidence") or name, "short": extra.get("short") or short_evidence(c), "proposal": proposal, "target": target,
             "existing": c.get("existing"), "uses": c["uses"], "files": c.get("files", []), "sources": c.get("sources", []), "copies": c.get("copies", []),
-            "variants": c.get("variants", []), "sizes": c.get("sizes", []), "retire": classes, "measured": [d["id"] for d in measured],
+            "variants": c.get("variants", []), "sizes": c.get("sizes", []), "working_name": c.get("working_name", not c.get("existing")), "app_words": c.get("app_words", []), "retire": classes, "measured": [d["id"] for d in measured],
             "build_from": top,
             "approved": None, "note": "",
         })
@@ -1508,13 +1744,13 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
         add("shadows", "One shadow", "; ".join(f"replace `{d['from_normalized']}` ({d['count']}×) with `{d['to_normalized']}`" for d in dsh) + ".", dsh, "shadows")
 
     # components
-    for area, key, title in (("button", "buttons", "One look per button kind"), ("input", "inputs", "One input look"), ("card", "cards", "One card"), ("badge", "badges", "One badge shape"), ("dialog", "dialogs", "One dialog look")):
+    for area, key, title in (("button", "buttons", "One look per button kind"), ("input", "inputs", "One input look"), ("card", "cards", "One look per card"), ("badge", "badges", "One badge shape"), ("dialog", "dialogs", "One dialog look")):
         items = [d for d in by_area[area] if d["action"] == "merge"]
         if not items:
             continue
         lines = []
         for d in items:
-            fam = f"{d['family']} button" if area == "button" else area
+            fam = f"{d['family']} button" if area == "button" else f"card `{d['family']}`" if area == "card" else area
             comps = sorted({c for v in d["variants"] for c in v["components"]})
             lines.append(f"{fam}: {len(d['variants'])} looks" + (f" ({', '.join(comps)} and inline markup)" if comps else " (inline markup)") + f", use variant 1 ({describe_sig(area, d['survivor']['signature'])})")
         add(key, title, "; ".join(lines) + ".", items, "components")
@@ -1525,7 +1761,7 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
     have = ", ".join(f"{x['name']} ({x['file']})" for x in existing if x["kind"] not in {d["kind"] for d in lib})
     if lib:
         items = "; ".join(f"{d['id']} {d['name']} ({d['short']})" for d in lib)
-        add("library", "Shared components", f"The screens rebuild these instead of using a component: {items}. Each becomes one component (or uses the one that exists), built from today's look so nothing on screen moves, and every use moves onto it." + (f" Already shared and used: {have}." if have else "") + " Answer per component (\"U1 yes, U3 no\").", lib, "library")
+        add("library", "Shared components", f"The screens write these out repeatedly instead of sharing one piece: {items}. Suggested: one shared component for each (or the one that exists), built from today's look so nothing on screen moves. Which to make, what each is called and what props it takes are the owner's to decide; the names here are working labels." + (f" Already shared and used: {have}." if have else "") + " Answer per item (\"U1 yes, U3 leave as is\").", lib, "library")
     elif meta.get("library", {}).get("no_framework"):
         add("library", "Shared components", "No component framework (a plain HTML/CSS site): its CSS classes are its components. Nothing to decide.", [], "info")
     elif not meta.get("library", {}).get("scanned"):
@@ -1542,6 +1778,11 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
     dec = {d["id"]: d for d in result["decisions"]}
     lines = [f"# Design catalog proposal: {title}", ""]
     lines.append(f"Measured {len(screens)} screens: {', '.join(s.name for s in screens)}.")
+    paths = Counter((s.path, (s.viewport or {}).get("width"), s.scheme) for s in screens)
+    again = sorted({p for (p, _, _), n in paths.items() if n > 1})
+    widths = sorted({w for _, w, _ in paths if w})
+    if again or len(widths) > 1:
+        lines.append("Counts are per snapshot, not per screen: " + "; ".join(b for b in (f"{', '.join(again)} measured more than once at the same size (a state reached by steps repeats the whole page unless its snapshot has a filter)" if again else "", f"{len(widths)} viewport widths ({', '.join(str(w) for w in widths)})" if len(widths) > 1 else "") if b) + ". A value seen on one screen can look like the most used; check before recommending a survivor.")
     asks = [g for g in groups if g["decisions"]]
     cm = result["meta"]["colors"].get("contrast")
     if cm and cm["checked"]:
@@ -1565,6 +1806,16 @@ def build_summary(title: str, screens: list[Screen], result: dict) -> str:
         for did in g["decisions"]:
             d = dec[did]
             lines.append(f"- {did}: " + (f"{d['evidence']}. " if d["area"] == "component" else "") + d["proposal"])
+            if d.get("api") and api_line(d["api"]):
+                lines.append(f"  - From the code, {api_line(d['api'])}. Which of these become props, and what they are called, is for you and the owner to settle.")
+            if d.get("question"):
+                where = lambda x: x.get("source") or " ".join(b for b in (x.get("screen"), x.get("component"), x.get("size")) if b)  # noqa: E731
+                lines.append(f"  - Ask it as: “{d['question']}”")
+                for t in d.get("looks", []):
+                    lines.append(f"  - `{t['look']}`" + (f": {t['measured']}" if t["measured"] else ": not measured") + (f"; padding {', '.join(t['paddings'][:4])}" if t["paddings"] else "") + (f"; radius {', '.join(t['radii'][:4])}" if t["radii"] else "") + (f"; at {', '.join(t['sources'][:6])}" if t["sources"] else f"; on {', '.join(t['screens'][:6])}"))
+                for reason in d.get("left_out_counts", {}):
+                    xs = [x for x in d["left_out"] if x["reason"] == reason]
+                    lines.append(f"  - left out, {CARD_LEFT_OUT[reason][1]}: " + "; ".join(where(x) for x in xs[:6]) + (f"; … {len(xs) - 6} more" if len(xs) > 6 else ""))
         lines.append("")
     if result.get("drift"):
         dr = result["drift"]
@@ -1665,6 +1916,24 @@ def build_visual(title: str, result: dict) -> str:
 
 # ------------------------------------------------------------------ main
 
+def keep_answers(path: str) -> str | None:
+    """Before proposals.json is rewritten: if the one on disk holds answers, notes or decisions added by hand,
+    keep it beside the new one and say so. IDs are renumbered by every analysis, so answers are not carried
+    over; they are kept so they can be copied back by hand."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    items = [x for x in (old.get("decisions") or []) + (old.get("groups") or []) if isinstance(x, dict)]
+    if not any(x.get("approved") is not None or x.get("note") for x in items):
+        return None
+    kept = os.path.splitext(path)[0] + "." + _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+    os.replace(path, kept)
+    print(f"proposals.json held answers or notes; kept as {os.path.basename(kept)}. The new file starts unanswered: copy the answers back by hand (IDs may have changed).", file=sys.stderr)
+    return kept
+
+
 def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: float, title: str | None, allowed: list[str], html: bool = False) -> dict:
     screens = load_screens(snapshots_dir)
     if not screens:
@@ -1688,9 +1957,10 @@ def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: 
         for m in d["members"]:
             color_names[m["hex"]] = fam
     comp_dec = []
+    cards, cards_left = collect_cards(screens, scan)
     for kind, prefix in (("button", "B"), ("input", "I"), ("card", "K"), ("badge", "P"), ("dialog", "M")):
-        comp_dec.extend(family_decisions(kind, prefix, collect_signatures(screens, kind), color_names))
-    lib_dec, lib_meta = library_decisions(scan, comp_dec)
+        comp_dec.extend(family_decisions(kind, prefix, cards if kind == "card" else collect_signatures(screens, kind), color_names))
+    lib_dec, lib_meta = library_decisions(scan, comp_dec, cards_left)
     decisions = color_dec + type_dec + sp_dec + r_dec + sh_dec + comp_dec + lib_dec
     meta = {"colors": color_meta, "typography": type_meta, "spacing": sp_meta, "radius": r_meta, "shadow": sh_meta, "library": lib_meta}
     groups = build_groups(decisions, meta, tokens)
@@ -1708,6 +1978,7 @@ def analyze(snapshots_dir: str, scan_path: str | None, out_dir: str, threshold: 
     if allowed:
         result["drift"] = analyze_drift(screens, allowed)
     os.makedirs(out_dir, exist_ok=True)
+    keep_answers(os.path.join(out_dir, "proposals.json"))
     with open(os.path.join(out_dir, "proposals.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1, default=lambda o: sorted(o) if isinstance(o, set) else str(o))
     with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as fh:

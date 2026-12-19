@@ -4,6 +4,7 @@
 Usage:
     python3 compare.py <before-dir> <after-dir> [--mapping .design-catalog/proposals.json]
                        [--all-approved] [--tolerance 1] [--out compare.md] [--json compare.json]
+                       [--write-unstable unstable.json] [--ignore unstable.json]
 
 Pairs files by name (home__1280.json in both folders). For every element it matches across the two
 snapshots it checks:
@@ -17,6 +18,14 @@ Elements present on one side only are listed as added/removed.
 
 Exit code 0 when there are no layout regressions and no unapproved style changes, 1 otherwise.
 Use --all-approved to treat every decision in the mapping as approved (when the user chose "all at once").
+
+Decisions added to the mapping by hand need only {id, area, from, to, approved, note}; area is color,
+font_size, font_weight, radius, spacing or shadow, and `from` may be a list. A decision that cannot be
+read is skipped with a warning (stderr and the report) and approves nothing.
+
+Repeatability: compare two measurements of unchanged code with no mapping. It must pass. If it does not,
+--write-unstable FILE records the elements that differ anyway, and --ignore FILE leaves them out of
+later compares (they are counted in the report, to be checked by eye).
 Standard library only.
 """
 
@@ -56,8 +65,34 @@ def load(folder: str) -> dict[str, dict]:
     return out
 
 
+AREA_ALIASES = {"colour": "color", "font-size": "font_size", "fontsize": "font_size", "border-radius": "radius", "box-shadow": "shadow", "font-weight": "font_weight"}
+# areas whose approved decisions change values on screen, so compare.py needs their before -> after
+VALUE_AREAS = ("color", "contrast", "font_size", "radius", "spacing", "shadow", "font_weight")
+LENGTH_KINDS = {"spacing": "spacing", "radius": "radius", "font_size": "font-size", "font_weight": "font-weight"}
+
+
+def num(v) -> float | None:
+    """A length as px: 14, "14", "14px", "0.875rem"."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    m = re.match(r"^(-?\d*\.?\d+)(px|rem)?$", str(v).strip())
+    return (float(m.group(1)) * (16 if m.group(2) == "rem" else 1)) if m else None
+
+
+def as_list(v) -> list:
+    return [] if v is None else list(v) if isinstance(v, (list, tuple)) else [v]
+
+
+def same_color(a: C.Color, b: C.Color, tol: float = 0.006) -> bool:
+    """The same colour and the same alpha: #111112 is not #1111129e."""
+    return C.delta(a, b) < tol and abs(a[3] - b[3]) < 0.02
+
+
 class Mapping:
-    """Approved before -> after values, by kind."""
+    """Approved before -> after values, by kind. A decision it cannot read is skipped with a warning, never a
+    crash: what it would have approved then shows up as unapproved, which is the safe way to be wrong."""
 
     def __init__(self, proposals: dict | None, all_approved: bool):
         self.colors: list[tuple[C.Color, C.Color, str]] = []  # (from, to, decision id)
@@ -65,14 +100,24 @@ class Mapping:
         self.shadows: list[tuple[str, str, str]] = []
         self.allowed_colors: list[tuple[C.Color, str]] = []  # survivors / tokens: any change *to* one of these from an approved member
         self.approved_ids: list[str] = []
-        if not proposals:
+        self.warnings: list[str] = []
+        if not isinstance(proposals, dict):
             return
+        decisions = []
+        for n, d in enumerate(proposals.get("decisions") or [], 1):
+            if not isinstance(d, dict):
+                self.warnings.append(f"decision {n} is not an object; skipped")
+                continue
+            if not d.get("id"):
+                d = dict(d, id=f"decision-{n}")
+                self.warnings.append(f"{d['id']} has no id; give it one so reports can name it")
+            decisions.append(d)
         # a decision inherits its group's answer unless it has its own
         group_of: dict[str, dict] = {}
-        for g in proposals.get("groups", []):
-            for did in g.get("decisions", []):
+        for g in proposals.get("groups") or []:
+            for did in (g.get("decisions") or []) if isinstance(g, dict) else []:
                 group_of[did] = g
-        by_id = {d["id"]: d for d in proposals.get("decisions", [])}
+        by_id = {d["id"]: d for d in decisions}
 
         def approved(d: dict) -> bool:
             if d.get("approved") is True:
@@ -86,82 +131,122 @@ class Mapping:
                 return False
             return all_approved
 
+        def area_of(d: dict) -> str:
+            a = str(d.get("area") or "").strip().lower()
+            return AREA_ALIASES.get(a, a)
+
         # an approved contrast fix replaces a cluster's final value, after any merge or fold into it
-        redirect = {d["cluster"]: (C.parse(d["to"]), d["id"]) for d in proposals.get("decisions", []) if d.get("area") == "contrast" and d.get("to") and approved(d)}
-        for d in proposals.get("decisions", []):
+        redirect = {}
+        for d in decisions:
+            if area_of(d) == "contrast" and d.get("cluster") and approved(d):
+                to = C.parse(str(d.get("to") or ""))
+                if to:
+                    redirect[d["cluster"]] = to
+        for d in decisions:
             if not approved(d):
                 continue
             self.approved_ids.append(d["id"])
-            area = d.get("area")
-            if area == "contrast":
-                to = C.parse(d.get("to") or "")
-                if to:
-                    self.allowed_colors.append((to, d["id"]))
-                    for m in d.get("members", []):
-                        frm = C.parse(m["value"])
-                        if frm:
-                            self.colors.append((frm, to, d["id"]))
-            elif area == "color":
-                to = C.parse(d.get("survivor") or "")
-                if not to:
-                    continue
+            try:
+                why = self._read(d, area_of(d), by_id, approved, redirect)
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
+                why = f"could not be read ({type(e).__name__}: {e})"
+            if why:
+                self.warnings.append(f"{d['id']} skipped: {why}")
+
+    def _colors_from(self, d: dict, to: C.Color) -> int:
+        """Every colour a decision retires, from its members and from a hand-written `from`."""
+        n = 0
+        values = [m.get("value") or m.get("hex") if isinstance(m, dict) else m for m in d.get("members") or []] + as_list(d.get("from"))
+        for v in values:
+            frm = C.parse(str(v)) if v is not None else None
+            if frm:
+                self.colors.append((frm, to, d["id"]))
+                n += 1
+        return n
+
+    def _read(self, d: dict, area: str, by_id: dict, approved, redirect: dict) -> str | None:
+        """Add what decision d approves. Returns why it was skipped, or None."""
+        did = d["id"]
+        if area == "contrast":
+            to = C.parse(str(d.get("to") or ""))
+            if not to:
+                if "fails" in d or "worst_ratio" in d:
+                    return "the analysis found no single fix for this contrast failure, so approving it approves no change; set `to` to the colour the owner chose"
+                return "a contrast decision needs `to` (the colour that passes)"
+            self.allowed_colors.append((to, did))
+            if not self._colors_from(d, to):
+                return "a contrast decision needs `from` (the colour it replaces) or `members`"
+        elif area == "color":
+            to = C.parse(str(d.get("survivor") or ""))
+            if to:
                 # a fold redirects the whole cluster to another cluster's survivor
-                target = d
-                hops = 0
+                target, hops = d, 0
                 while target.get("fold_into") and target["fold_into"] in by_id and approved(by_id[target["fold_into"]]) and hops < 5:
                     target = by_id[target["fold_into"]]
                     hops += 1
-                to = C.parse(target.get("survivor") or "") or to
-                if target["id"] in redirect and redirect[target["id"]][0]:
-                    to = redirect[target["id"]][0]
-                self.allowed_colors.append((to, d["id"]))
-                for m in d.get("members", []):
-                    frm = C.parse(m["value"])
-                    if frm:
-                        self.colors.append((frm, to, d["id"]))
-            elif area in ("spacing", "radius", "font_size"):
-                kind = {"spacing": "spacing", "radius": "radius", "font_size": "font-size"}[area]
-                self.lengths[kind].append((float(d["from"]), float(d["to"]), d["id"]))
-            elif area == "shadow":
-                self.shadows.append((d.get("from_normalized") or d["from"], d.get("to_normalized") or d["to"], d["id"]))
-            elif area == "heading":
-                s = d.get("survivor") or {}
-                for m in d.get("members", []):
-                    if m.get("size") and s.get("size"):
-                        self.lengths["font-size"].append((float(m["size"]), float(s["size"]), d["id"]))
-                    c_from, c_to = C.parse(m.get("color") or ""), C.parse(s.get("color") or "")
-                    if c_from and c_to:
-                        self.colors.append((c_from, c_to, d["id"]))
-            elif area in ("button", "input", "card", "badge", "dialog"):
-                surv = (d.get("survivor") or {}).get("signature", {})
-                for v in d.get("variants", [])[1:]:
-                    sig = v.get("signature", {})
-                    for k in set(sig) | set(surv):
-                        a, b = sig.get(k), surv.get(k)
-                        if a is None or b is None or a == b:
-                            continue
-                        if k in COLOR_PROPS:
-                            ca, cb = C.parse(a), C.parse(b)
-                            if ca and cb:
-                                self.colors.append((ca, cb, d["id"]))
-                        elif k == "box-shadow":
-                            self.shadows.append((a, b, d["id"]))
-                        else:
-                            pa, pb = px(a), px(b)
-                            if pa is not None and pb is not None:
-                                kind = "radius" if k == "border-radius" else "font-size" if k == "font-size" else "spacing"
-                                self.lengths[kind].append((pa, pb, d["id"]))
-                            elif k == "font-weight":
-                                self.lengths["font-weight"].append((float(a), float(b), d["id"]))
+                to = C.parse(str(target.get("survivor") or "")) or to
+                to = redirect.get(target["id"]) or to
+            # a hand-added decision says it directly: from -> to
+            to = C.parse(str(d.get("to") or "")) if d.get("to") is not None else to
+            if not to:
+                return "a colour decision needs `from` and `to` (CSS colours), or `survivor` and `members`"
+            self.allowed_colors.append((to, did))
+            if not self._colors_from(d, to):
+                return "a colour decision needs `from` (the colour or colours it replaces) or `members`"
+        elif area in LENGTH_KINDS:
+            froms, to = [num(v) for v in as_list(d.get("from"))], num(d.get("to"))
+            if to is None or not froms or None in froms:
+                return f"a {area} decision needs `from` and `to` as px numbers (13, \"13px\"); `from` may be a list"
+            for f in froms:
+                self.lengths[LENGTH_KINDS[area]].append((f, to, did))
+        elif area == "shadow":
+            froms, to = as_list(d.get("from_normalized") or d.get("from")), d.get("to_normalized") or d.get("to")
+            if not froms or not to or not all(isinstance(v, str) for v in froms + [to]):
+                return "a shadow decision needs `from` and `to` as box-shadow values (\"none\" for no shadow); `from` may be a list"
+            for f in froms:
+                self.shadows.append((f, to, did))
+        elif area == "heading":
+            s = d.get("survivor") or {}
+            for m in d.get("members") or []:
+                if m.get("size") and s.get("size"):
+                    self.lengths["font-size"].append((float(m["size"]), float(s["size"]), did))
+                c_from, c_to = C.parse(m.get("color") or ""), C.parse(s.get("color") or "")
+                if c_from and c_to:
+                    self.colors.append((c_from, c_to, did))
+        elif area in ("button", "input", "card", "badge", "dialog"):
+            surv = (d.get("survivor") or {}).get("signature", {})
+            for v in (d.get("variants") or [])[1:]:
+                sig = v.get("signature", {})
+                for k in set(sig) | set(surv):
+                    a, b = sig.get(k), surv.get(k)
+                    if a is None or b is None or a == b:
+                        continue
+                    if k in COLOR_PROPS:
+                        ca, cb = C.parse(a), C.parse(b)
+                        if ca and cb:
+                            self.colors.append((ca, cb, did))
+                    elif k == "box-shadow":
+                        self.shadows.append((a, b, did))
+                    else:
+                        pa, pb = px(a), px(b)
+                        if pa is not None and pb is not None:
+                            kind = "radius" if k == "border-radius" else "font-size" if k == "font-size" else "spacing"
+                            self.lengths[kind].append((pa, pb, did))
+                        elif k == "font-weight":
+                            self.lengths["font-weight"].append((float(a), float(b), did))
+        elif d.get("from") is not None and d.get("to") is not None:
+            # it names a change but not one of the areas checked here: say so rather than pass silently
+            return f"area \"{d.get('area')}\" is not one compare.py checks; use color, font_size, font_weight, radius, spacing or shadow"
+        return None
 
     def color_ok(self, a: str, b: str) -> str | None:
         ca, cb = C.parse(a), C.parse(b)
         if not ca or not cb:
             return None
-        if C.delta(ca, cb) < 0.004 and abs(ca[3] - cb[3]) < 0.02:
+        if same_color(ca, cb, 0.004):
             return "same"
         for frm, to, did in self.colors:
-            if C.delta(ca, frm) < 0.006 and C.delta(cb, to) < 0.006:
+            if same_color(ca, frm) and same_color(cb, to):
                 return did
         return None
 
@@ -187,13 +272,35 @@ class Mapping:
 
 
 def norm_shadow(s: str) -> str:
-    def repl(m):
-        c = C.parse(m.group(0))
-        return C.to_hex(c) if c else m.group(0)
-    s = re.sub(r"(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\([^)]*\)", repl, s or "")
-    layers = [l.strip() for l in re.split(r",(?![^(]*\))", s) if l.strip()]
-    kept = [l for l in layers if not (re.search(r"#[0-9a-f]{6}00\b", l) and not re.search(r"(?<![\d.])[1-9]\d*(?:\.\d+)?px", l))]
-    return ", ".join(kept) if kept else "none"
+    """One spelling per shadow, so a hand-written `0 12px 30px rgb(0 0 0 / 0.1)` equals the computed
+    `rgba(0, 0, 0, 0.1) 0px 12px 30px 0px`: per layer the colour as hex, then x y blur spread in px, then
+    `inset`. The empty transparent layers Tailwind emits for its ring slots are dropped."""
+    s = (s or "").strip()
+    if not s or s == "none":
+        return "none"
+    out = []
+    for layer in (l.strip() for l in re.split(r",(?![^(]*\))", s)):
+        if not layer:
+            continue
+        color, nums, inset, odd = None, [], False, False
+        for t in re.findall(r"[a-zA-Z-]+\([^)]*\)|\S+", layer):
+            n = re.fullmatch(r"(-?\d*\.?\d+)(px)?", t)
+            if t == "inset":
+                inset = True
+            elif n and (n.group(2) or float(n.group(1)) == 0):
+                nums.append(float(n.group(1)))
+            elif C.parse(t):
+                color = C.parse(t)
+            else:
+                odd = True
+        if odd or not 2 <= len(nums) <= 4:
+            out.append(re.sub(r"\s+", " ", layer))  # not a shadow this reads (var(), em): compared as written
+            continue
+        if color and color[3] < 0.004 and not any(nums):
+            continue
+        nums += [0.0] * (4 - len(nums))
+        out.append(" ".join([C.to_hex(color) if color else "currentcolor"] + [f"{n:g}px" for n in nums] + (["inset"] if inset else [])))
+    return ", ".join(out) if out else "none"
 
 
 def match_elements(before: dict, after: dict, tolerance: float) -> tuple[list[tuple[dict, dict]], list[dict], list[dict]]:
@@ -230,10 +337,19 @@ def match_elements(before: dict, after: dict, tolerance: float) -> tuple[list[tu
     return pairs, still, added
 
 
-def compare_screen(name: str, before: dict, after: dict, mapping: Mapping, tolerance: float) -> dict:
+def compare_screen(name: str, before: dict, after: dict, mapping: Mapping, tolerance: float, ignore: set | frozenset = frozenset()) -> dict:
+    """ignore: selectors of elements known to differ between two runs of unchanged code (see --ignore)."""
     pairs, removed, added = match_elements(before, after, tolerance)
-    layout, text, approved, unapproved = [], [], [], []
+    layout, text, approved, unapproved, ignored = [], [], [], [], []
+    notes = []
+    if before.get("viewport") and after.get("viewport") and before["viewport"] != after["viewport"]:
+        notes.append(f"measured at different viewports ({before['viewport'].get('width')}x{before['viewport'].get('height')} before, {after['viewport'].get('width')}x{after['viewport'].get('height')} after)")
+    if before.get("reducedMotion") is not None and after.get("reducedMotion") is not None and before["reducedMotion"] != after["reducedMotion"]:
+        notes.append("measured with different motion settings (reduced motion on one side only); animated elements will differ")
     for b, a in pairs:
+        if b["sel"] in ignore:
+            ignored.append(b["sel"])
+            continue
         if any(abs(x - y) > tolerance for x, y in zip(b["r"], a["r"])):
             layout.append({"sel": b["sel"], "tag": b["t"], "text": b.get("txt", ""), "component": " < ".join(b.get("rc", [])[:2]), "before": b["r"], "after": a["r"]})
         if (b.get("txt") or "") != (a.get("txt") or ""):
@@ -262,7 +378,19 @@ def compare_screen(name: str, before: dict, after: dict, mapping: Mapping, toler
                 continue
             item = {"sel": b["sel"], "tag": b["t"], "text": b.get("txt", ""), "component": " < ".join(b.get("rc", [])[:2]), "prop": prop, "before": vb, "after": va, "decision": verdict}
             (approved if verdict else unapproved).append(item)
-    return {"screen": name, "paired": len(pairs), "removed": [{"sel": e["sel"], "tag": e["t"], "text": e.get("txt", "")} for e in removed], "added": [{"sel": e["sel"], "tag": e["t"], "text": e.get("txt", "")} for e in added], "layout": layout, "text": text, "approved": approved, "unapproved": unapproved}
+    return {"screen": name, "paired": len(pairs), "removed": [{"sel": e["sel"], "tag": e["t"], "text": e.get("txt", "")} for e in removed], "added": [{"sel": e["sel"], "tag": e["t"], "text": e.get("txt", "")} for e in added], "layout": layout, "text": text, "approved": approved, "unapproved": unapproved, "ignored": ignored, "notes": notes}
+
+
+def differing(results: list[dict]) -> dict[str, list[str]]:
+    """Per screen, the selectors of elements that moved or changed style: after two runs of unchanged code,
+    the elements that cannot be measured repeatably. Elements that appear or disappear between runs are not
+    listed: they never fail a comparison, they are reported under Structure to be read by eye."""
+    out = {}
+    for r in results:
+        sels = sorted({it["sel"] for it in r["layout"] + r["unapproved"] + r["approved"]})
+        if sels:
+            out[r["screen"]] = sels
+    return out
 
 
 def summarize(results: list[dict], mapping: Mapping, before_only: list[str], after_only: list[str]) -> str:
@@ -274,10 +402,24 @@ def summarize(results: list[dict], mapping: Mapping, before_only: list[str], aft
     lines.append(f"**{verdict}**: {total_ok} approved style changes, {total_un} unapproved, {total_layout} layout changes across {len(results)} screens. Approved decisions in mapping: {', '.join(mapping.approved_ids) or 'none'}.")
     if before_only or after_only:
         lines.append(f"Unpaired snapshot files: before only {before_only or '-'}; after only {after_only or '-'}.")
+    total_ignored = sum(len(r.get("ignored", [])) for r in results)
+    if total_ignored:
+        lines.append(f"Not checked: {total_ignored} elements listed as unstable (--ignore). Look at them by eye.")
     lines.append("")
-    for r in results:
-        lines.append(f"## {r['screen']}: {r['paired']} elements paired, {len(r['removed'])} removed, {len(r['added'])} added")
+    if mapping.warnings:
+        lines.append(f"## Decisions not understood ({len(mapping.warnings)})")
         lines.append("")
+        lines.append("Nothing was approved from these, so the changes they describe are listed as unapproved. For a decision you added, the format is in references/apply.md, *Decisions you add by hand*.")
+        lines.append("")
+        for w in mapping.warnings:
+            lines.append(f"- {w}")
+        lines.append("")
+    for r in results:
+        lines.append(f"## {r['screen']}: {r['paired']} elements paired, {len(r['removed'])} removed, {len(r['added'])} added" + (f", {len(r['ignored'])} not checked (unstable)" if r.get("ignored") else ""))
+        lines.append("")
+        for n in r.get("notes", []):
+            lines.append(f"Note: {n}.")
+            lines.append("")
         if r["layout"]:
             lines.append(f"### Layout changed ({len(r['layout'])})")
             for it in r["layout"][:25]:
@@ -326,18 +468,39 @@ def main(argv=None) -> int:
     ap.add_argument("--tolerance", type=float, default=1.0, help="px tolerance for layout boxes (default 1)")
     ap.add_argument("--out", default=None, help="write the Markdown report here (default: print)")
     ap.add_argument("--json", default=None, help="also write machine-readable results")
+    ap.add_argument("--write-unstable", default=None, metavar="FILE", help="after comparing two runs of unchanged code: write the elements that differ anyway to FILE")
+    ap.add_argument("--ignore", default=None, metavar="FILE", help="do not check the elements listed in FILE (written by --write-unstable)")
     args = ap.parse_args(argv)
     before, after = load(args.before), load(args.after)
     if not before or not after:
         print("no snapshots found in one of the folders", file=sys.stderr)
         return 2
     proposals = None
-    if args.mapping and os.path.exists(args.mapping):
-        with open(args.mapping, encoding="utf-8") as fh:
-            proposals = json.load(fh)
+    if args.mapping:
+        try:
+            with open(args.mapping, encoding="utf-8") as fh:
+                proposals = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"cannot read --mapping {args.mapping}: {e}", file=sys.stderr)
+            return 2
     mapping = Mapping(proposals, args.all_approved)
+    for w in mapping.warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    ignore: dict = {}
+    if args.ignore:
+        try:
+            with open(args.ignore, encoding="utf-8") as fh:
+                ignore = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"cannot read --ignore {args.ignore}: {e}", file=sys.stderr)
+            return 2
     common = sorted(set(before) & set(after))
-    results = [compare_screen(n, before[n], after[n], mapping, args.tolerance) for n in common]
+    results = [compare_screen(n, before[n], after[n], mapping, args.tolerance, frozenset(ignore.get(n, []))) for n in common]
+    if args.write_unstable:
+        unstable = differing(results)
+        with open(args.write_unstable, "w", encoding="utf-8") as fh:
+            json.dump(unstable, fh, indent=1)
+        print(f"{sum(len(v) for v in unstable.values())} unstable elements on {len(unstable)} screens written to {args.write_unstable}")
     md = summarize(results, mapping, sorted(set(before) - set(after)), sorted(set(after) - set(before)))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
@@ -348,7 +511,7 @@ def main(argv=None) -> int:
         print(md)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump({"screens": results, "approved_ids": mapping.approved_ids}, fh, indent=1)
+            json.dump({"screens": results, "approved_ids": mapping.approved_ids, "warnings": mapping.warnings}, fh, indent=1)
     failed = any(r["layout"] or r["unapproved"] for r in results)
     return 1 if failed else 0
 

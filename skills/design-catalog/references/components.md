@@ -1,10 +1,29 @@
 # Building the component library
 
-Read this when building the components the owner approved in the "Shared components" group (`U1`…). Each component reproduces today's look exactly, so moving a screen onto it changes nothing on screen; [apply.md](apply.md) has the order of work and the checks.
+Read this when building the components the owner chose in the "Shared components" group (`U1`…). Build only those, under the names and with the props settled with the owner. Each component reproduces today's look exactly, so moving a screen onto it changes nothing on screen; [apply.md](apply.md) has the order of work and the checks.
+
+## The app decides, the skill reads
+
+Which components exist, what they are called, which props they take and how they behave all come from this app's code, not from this file. The scan and the analysis report what the screens repeat and where the uses differ; you and the owner turn that into an API. Read each approved item in `proposals.json` before writing anything:
+
+- `sources` and `copies`: every place the element is written, with its classes.
+- `api`: per property (fill, text colour, border, shadow, radius, padding, size, type), what every use writes the same (`constant`) and what differs, with the values and how often each is written (`varies`). It reports; it does not decide.
+- `existing`: the component the app already has for this, with its variants. That component's props and names are the API; extend it, never replace it.
+- `working_name` and `app_words`: whether the item's name is only the scan's label, and what the code already calls the thing (`.btn`, `PrimaryButton`). An item the scan could not name at all (`Repeated <h2>`) has no suggested file: the owner says what it is.
+
+From there, propose the API and confirm it with the owner in the components question:
+
+- What is constant goes into the component.
+- A property with a few values that each repeat is a candidate for a prop. Name the prop and its values with the app's own words: an existing component's prop names, the token names in the classes (`bg-panel`, `shadow-raised`), a CSS class the app already has (`.btn-quiet`), or what the owner calls them. If the code offers no word, ask; do not invent a vocabulary.
+- A property that differs in almost every use (padding, width, margin) stays where the element is used, passed through `className`.
+- A value written once is a one-off: it keeps its classes at that call site.
+- Two values that look like the same thing drifted apart are a look decision for the owner, not a prop.
+
+The sections below are worked examples from one app (Tailwind v4, Radix, classes like `bg-text` and `rounded-control`). They show the shape of a component that reproduces today's look; the names, variants, props and parts in them belong to that app. Do not copy them onto another.
 
 ## Principles
 
-- **Only the primitives the app uses**, each in the app's shared UI folder (`meta.library.folder` in `proposals.json`; `components/ui/` by default), named like the app's other component files.
+- **Only what the app repeats and the owner chose**, each in the app's shared UI folder (`meta.library.folder` in `proposals.json`; `components/ui/` by default), named like the app's other component files.
 - **Today's classes, moved, not rewritten.** The class string in the component is the `@apply` list of the CSS class it replaces, in the same order, or the class string the screens repeat. Tokens stay tokens (`bg-text`, `rounded-control`); do not "clean up" values.
 - **Small, typed API**: `variant` and `size` for the looks the screens actually use, the element's own props passed through, `className` for placement at the call site. Composition for structure (`DialogContent`, `DialogTitle`), not a boolean per page.
 - **Only existing dependencies.** `asChild` needs Radix `Slot` (`meta.library.as_child`); `cva` only if installed (`meta.library.variants`); `cn()` only if the app has one (`meta.library.class_merge`). Otherwise a plain object map and a string join, as below.
@@ -87,10 +106,33 @@ export function DialogTitle({ className, ...props }: ComponentProps<typeof D.Tit
 - Everything the screens set on `Content` (`onOpenAutoFocus`, `aria-describedby`, `tabIndex`, `style`) passes through untouched; focus behaviour is part of the dialog's behaviour.
 - Animation classes and keyframes stay in the stylesheet; the component just uses them.
 
-## Card, Badge, others
+## Elements the scan keeps apart
 
-- **Card**: `Card` with the container classes; `CardHeader`, `CardTitle`, `CardContent` only if the screens repeat that inner structure (the scan lists part classes like `.card-header` under `parts`). Padding variants only if two paddings were approved as intended.
-- **Badge or Chip**: one shape, a `tone` variant per colour pair measured (`neutral`, `danger`, `success`…). A selectable chip (pressed state) is its own component, not a Badge.
+These are reported separately so that they are not folded into a component they do not belong to. None of them prescribes a component.
+
+- **Icon-only buttons** (a square of fixed size holding an icon or one character, no label) share no padding, type or often fill with the labelled button, so they are never counted as copies of `Button`. The scan lists them as their own item with what they share and where they differ. Whether they become a small component, a size of the app's button (the item says when the app's `Button` already has one), or stay as written is the owner's call.
+- **Inputs inside a group** (a component such as `FieldGroup` that draws the box round a prefix and a transparent input), and inputs that draw no box of their own, are listed under "left alone as intended". The input is bare on purpose; wrapping it in the app's field component would draw a second box. If the screens build the same group by hand in several files, the group is what repeats.
+- **Rounded containers that are probably not cards**: see below.
+
+## Cards and other containers
+
+An app has many rounded containers and only some are cards. The `Card` item in `proposals.json` reports both, read from the code and the screens:
+
+- `looks`: the containers grouped by what paints them, each called by the classes the code writes for it (`bg-panel`, `border border-line`, `bg-bg shadow-raised`), with its measured values, paddings, radii and source lines. These are the app's looks; nothing in the skill names them or says how many there should be.
+- `left_out`: the rounded containers that are probably something else (a fixed bar, a frame with no padding round media or an illustration, a piece inside one, a full-width section, a menu, a one-off), each with the reason. They stay as written.
+- `api`: what all the kept containers share and which properties differ.
+
+Build what the owner approved from that question, and take the API from the evidence:
+
+- One variant per approved look, holding that look's classes exactly as the screens write them. The prop and its values are named with the app's words (see above); if the app's card already has variants, the looks map onto those.
+- Padding and radius go into the component only when every use writes the same; when they differ between uses they stay in each use's `className`. Do not add a prop to cover three paddings.
+- A look written once stays a `className` on that one container. A left-out container is not moved onto the component and gets no variant.
+- Inner parts (a header, a title) only if the screens repeat that structure (the scan lists part classes like `.card-header` under `parts`).
+- A use that is a `<section>` or `<li>` keeps its element.
+
+## Badge and other primitives
+
+- **Badge or Chip**: one shape, a variant per colour pair the screens use, named with the app's own words for them. A selectable chip (pressed state) is its own component, not a Badge.
 - **Other headless primitives** the scan found assembled by hand (Slider, Popover, Select, Tabs): the same pattern as Dialog, one wrapper exporting the styled parts.
 
 ## Vue, Svelte and Astro

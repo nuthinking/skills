@@ -21,7 +21,8 @@ What it finds
 - inline_styles: style={{ }} and style="" occurrences with their values
 - drift_signals: grey palette families mixed, arbitrary values, off-grid spacing, duplicate
   component kinds, raw palette use next to defined tokens, dark mode presence
-- component_candidates: primitives (button, input, dialog, card, badge, ...) that screens rebuild
+- component_left_alone: inputs that are bare on purpose (inside a group component, or drawing no box)
+- component_candidates: primitives (button, icon-button, input, dialog, card, badge, ...) that screens rebuild
   instead of using a component: CSS component classes (@layer components / @apply) with their uses
   and hand-copied look-alikes, the same class string repeated across files, and headless primitives
   (Radix, Headless UI, Base UI, Ark) assembled by hand in several files. Found from source alone, so
@@ -635,9 +636,11 @@ def find_components(root: str, files: list[str]) -> list[dict]:
 
 # ---------------------------------------------------------------- component candidates
 
-# the canonical component a primitive kind becomes, and the names an existing one may have
-PRIMITIVE_NAMES = {"button": "Button", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
-EXISTING_NAMES = {"button": {"Button"}, "input": {"Input", "Field", "TextField", "TextInput"}, "textarea": {"Textarea", "TextArea"}, "select": {"Select"}, "card": {"Card"}, "badge": {"Badge", "Chip", "Pill", "Tag"}, "dialog": {"Dialog", "Modal"}}
+# Working labels for the kinds of element the scan can tell apart, and the names an existing component of that
+# kind may have. A label is only a handle for the report: when the app has its own component the candidate
+# takes that name, and what a new component is called is settled with the owner, never here.
+PRIMITIVE_NAMES = {"button": "Button", "icon-button": "IconButton", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
+EXISTING_NAMES = {"button": {"Button"}, "icon-button": {"IconButton"}, "input": {"Input", "Field", "TextField", "TextInput"}, "textarea": {"Textarea", "TextArea"}, "select": {"Select"}, "card": {"Card"}, "badge": {"Badge", "Chip", "Pill", "Tag"}, "dialog": {"Dialog", "Modal"}}
 CLASS_KIND = [
     ("button", re.compile(r"^(btn|button|cta)(?:-|$)")),
     ("textarea", re.compile(r"^textarea(?:-|$)")),
@@ -727,7 +730,10 @@ def variant_of(name: str, base_visual: frozenset | None = None, visual: frozense
     return "part", word
 
 
-def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
+NOT_TEXT_INPUTS = re.compile(r"\btype\s*=\s*\{?[\"'](?:checkbox|radio|range|file|color|hidden|submit|button|image|reset)[\"']")
+
+
+def kind_from_markup(tag: str | None, toks: frozenset, attrs: str = "") -> str | None:
     """Guess which primitive a class string styles, from its tag and utilities. None for layout."""
     if not tag:
         return None
@@ -740,9 +746,12 @@ def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
         # a styled control, not an invisible one laid over something else (a colour or file picker)
         if bases & {"opacity-0", "sr-only", "hidden", "invisible"} or not (has("border", "bg", "rounded") or has("px", "py", "p")):
             return None
+        if low == "input" and NOT_TEXT_INPUTS.search(attrs):
+            return None  # a checkbox, radio or slider is not a text field that bypasses the field component
         return low
     if low == "button" and padded and (has("rounded") or has("bg") or has("border")):
-        return "button"
+        # an icon-only button is its own primitive: nothing about it copies the labelled Button
+        return "icon-button" if icon_only(toks, attrs) else "button"
     if (low == "a" or tag.endswith("Link")) and padded and boxed:
         return "button"
     if low == "span" and has("rounded") and has("bg") and has("px") and (has("text-xs") or "text-xs" in bases or "text-sm" in bases):
@@ -750,6 +759,243 @@ def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
     if low in ("div", "section", "article", "li", "aside") and boxed and has("p", "px", "py") and (has("border") or has("shadow")):
         return "card"
     return None
+
+
+def tag_end(text: str, start: int) -> int:
+    """Index just past the `>` that ends the tag opening at start. Braces and quotes are skipped, so the `>`
+    of an arrow function or a comparison inside an attribute does not end it."""
+    depth, quote, i, stop = 0, None, start, min(len(text), start + 4000)
+    while i < stop:
+        ch = text[i]
+        if quote:
+            if ch == quote and text[i - 1] != "\\":
+                quote = None
+        elif ch in "\"'`":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == ">" and depth <= 0:
+            return i + 1
+        i += 1
+    return stop
+
+
+def open_tag(text: str, off: int) -> str:
+    """The whole opening tag whose attributes contain off: `<div aria-hidden className="…">`."""
+    start = text.rfind("<", 0, off)
+    return text[start:tag_end(text, start)] if start >= 0 else ""
+
+
+def enclosing_component(text: str, off: int, names) -> str | None:
+    """The innermost of the named components whose children contain off, or None."""
+    best = None
+    for name in names:
+        opens = []
+        for m in re.finditer(r"<(/?)" + re.escape(name) + r"(?![\w.])", text[:off]):
+            if m.group(1):
+                if opens:
+                    opens.pop()
+            elif not text[m.start():tag_end(text, m.start())].endswith("/>"):
+                opens.append(m.start())
+        if opens and (best is None or opens[-1] > best[0]):
+            best = (opens[-1], name)
+    return best[1] if best else None
+
+
+BREAKPOINTS = {"sm", "md", "lg", "xl", "2xl", "3xl"}
+# a component that draws the box round an input it is given: the input inside is meant to be bare
+INPUT_GROUP_RE = re.compile(r"^(?:Input|Field|Form|Control|Search|Combobox|Command|Autocomplete)\w*(?:Group|Wrapper|Wrap|Box|Shell|Addon|Control|Item|Row|Input)$")
+CONTAINER_TAGS = {"div", "section", "article", "li", "aside"}
+LEFT_OUT = {
+    "bar": "fixed or sticky: a bar or overlay, not a card",
+    "decorative": "decorative (aria-hidden or no pointer events): part of an illustration",
+    "overlay": "positioned over the page (absolute): a menu, popover or illustration piece",
+    "frame": "no padding: a frame around media, an illustration, a list or a table",
+    "row": "control-sized (fixed height or tight padding): a row or inline box",
+    "section": "spans the page: a layout section",
+    "nested": "inside a frame or decoration: a piece of an illustration",
+    "one-off": "one of a kind: stays as written",
+}
+
+
+def resting(tokens) -> list[dict]:
+    """Classified utilities that apply at rest: no hover, focus, dark or group variants (breakpoints are fine)."""
+    out = []
+    for t in tokens:
+        c = classify_token(t)
+        if c and not (set(c["variants"]) - BREAKPOINTS):
+            out.append(c)
+    return out
+
+
+def scale_number(value: str) -> float | None:
+    """Tailwind scale value as a number: `6`, `2.5`, `[18px]` (in units of 4px). None for names and tokens."""
+    m = re.fullmatch(r"\[(\d*\.?\d+)(px|rem)\]", value)
+    if m:
+        return float(m.group(1)) * (4 if m.group(2) == "rem" else 0.25)
+    return float(value) if re.fullmatch(r"\d*\.?\d+", value) else None
+
+
+def component_paints(text: str, name: str) -> bool:
+    """Whether the component called name, defined in text, draws a box itself: a fill, border or ring among
+    the classes it writes. shadcn's FormControl (a Slot) and FormItem (spacing only) do not, so an input
+    inside them is not excused by them."""
+    m = re.search(r"\b(?:function|const|let)\s+" + re.escape(name) + r"\b", text)
+    body = text
+    if m:
+        nxt = re.search(r"\n(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|const|let)\s+[A-Z]", text[m.end():])
+        body = text[m.start():m.end() + nxt.start()] if nxt else text[m.start():]
+    for lit, _ in extract_strings(body):
+        for c in resting(lit.split()):
+            if c["prefix"] == "bg" and c["category"] == "color" and c["value"] not in ("transparent", "none", "inherit"):
+                return True
+            if c["prefix"] in ("border", "ring") and c["value"] not in ("0", "none", "transparent"):
+                return True
+    return False
+
+
+def bare_input(toks) -> bool:
+    """An input that draws no box of its own: transparent or no fill, no border, ring, shadow or radius. The box
+    belongs to whatever wraps it (a prefix + input group)."""
+    for c in resting(toks):
+        if c["prefix"] == "bg" and c["value"] not in ("transparent", "none", "inherit"):
+            return False
+        if c["category"] in ("border", "ring", "radius", "shadow") and c["value"] not in ("0", "none"):
+            return False
+        if c["prefix"] in ("border", "shadow", "ring") and c["category"] == "color" and c["value"] not in ("transparent", "none"):
+            return False
+    return True
+
+
+def icon_only(toks, attrs: str = "") -> bool:
+    """A button that holds an icon or one character, not a label: a square of fixed size with no horizontal
+    padding, or one named by `aria-label` with the same small padding on every side (`p-1.5`)."""
+    cs = resting(toks)
+    pads = {c["prefix"]: c["value"] for c in cs if c["category"] == "spacing" and re.fullmatch(r"p[xytrblse]?", c["prefix"]) and not c["variants"]}
+    if "aria-label" in attrs and set(pads) == {"p"} and (scale_number(pads["p"]) or 99) <= 3:
+        return True
+    size = {}
+    for c in resting(toks):
+        if c["category"] == "sizing" and c["prefix"] in ("size", "w", "h") and scale_number(c["value"]) is not None and not c["variants"]:
+            size[c["prefix"]] = c["value"]
+        if c["category"] == "spacing" and c["prefix"] in ("px", "pl", "pr", "ps", "pe") and (scale_number(c["value"]) or 0) > 0:
+            return False
+    side = size.get("size") or (size.get("w") if size.get("w") == size.get("h") else None)
+    return side is not None and (scale_number(side) or 99) <= 16
+
+
+def paint_classes(toks) -> str:
+    """The classes that paint an element, as written, in a fixed order (fill, border, shadow) so two
+    spellings of one look group together: `bg-panel`, `border border-line`, `bg-bg shadow-raised`."""
+    paint = []
+    for part in ("bg", "border", "shadow"):
+        for t in toks:
+            c = classify_token(t)
+            if not c or c["variants"] or t in paint:
+                continue
+            is_fill = c["prefix"] == "bg" and c["category"] == "color" and c["value"] not in ("transparent", "none", "inherit")
+            is_border = c["prefix"] in ("border", "ring") and c["value"] not in ("0", "transparent", "none")
+            is_shadow = c["prefix"] == "shadow" and c["value"] not in ("none", "0")
+            if (part == "bg" and is_fill) or (part == "border" and is_border) or (part == "shadow" and is_shadow):
+                paint.append(t)
+    return " ".join(paint)
+
+
+def container_look(tag: str | None, toks, attrs: str = "") -> dict | None:
+    """A rounded container that paints something (fill, border or shadow): the paint classes it is written
+    with, exactly as the code has them (`bg-panel`, `border border-line`, `bg-bg shadow-raised`), or why it is
+    probably not a card at all. None for anything else. Nothing is named or classified here: the app's own
+    classes are the looks. The left-out reason is a guess, for the agent to confirm."""
+    if not tag or tag.lower() not in CONTAINER_TAGS:
+        return None
+    cs = resting(toks)
+    bases = {split_variants(t)[1].lstrip("!") for t in toks if not (set(split_variants(t)[0]) - BREAKPOINTS)}
+    radii = [c["value"] for c in cs if c["category"] == "radius" and c["prefix"] == "rounded" and c["value"] not in ("none", "0")]
+    if not radii or "full" in radii:
+        return None  # square, or a pill or avatar
+    fill = [c["value"] for c in cs if c["category"] == "color" and c["prefix"] == "bg" and c["value"] not in ("transparent", "none", "inherit")]
+    border = any(c["category"] in ("border", "ring") and c["prefix"] in ("border", "ring") and c["value"] != "0" for c in cs)
+    shadow = any(c["prefix"] == "shadow" and c["value"] not in ("none", "0") for c in cs)
+    if not (fill or border or shadow):
+        return None
+    pads = sorted(f"{c['prefix']}-{c['value']}" for c in cs if c["category"] == "spacing" and re.fullmatch(r"p[xytrblse]?", c["prefix"]) and not c["variants"] and c["value"] != "0")
+    pad_max = max((scale_number(p.split("-", 1)[1]) or 4 for p in pads), default=0)
+    fixed_h = [scale_number(c["value"]) for c in cs if c["category"] == "sizing" and c["prefix"] in ("h", "size") and not c["variants"]]
+    out = None
+    if bases & {"fixed", "sticky"}:
+        out = "bar"
+    elif re.search(r"aria-hidden(?!\s*=\s*\{?\s*[\"']?false)", attrs) or "pointer-events-none" in bases:
+        out = "decorative"
+    elif "absolute" in bases:
+        out = "overlay"
+    elif not pads:
+        out = "frame"
+    elif pad_max < 3 or any(h is not None and h <= 16 for h in fixed_h):
+        out = "row"
+    return {"paint": paint_classes(toks), "left_out": out, "padding": " ".join(pads), "radius": " ".join(f"rounded-{r}" if r != "DEFAULT" else "rounded" for r in dict.fromkeys(radii))}
+
+
+API_PROPERTIES = (
+    ("fill", lambda c: c["prefix"] == "bg" and c["category"] == "color"),
+    ("text colour", lambda c: c["prefix"] == "text" and c["category"] == "color"),
+    ("border", lambda c: c["prefix"] in ("border", "ring", "outline", "divide") or c["category"] in ("border", "ring")),
+    ("shadow", lambda c: c["prefix"] == "shadow"),
+    ("radius", lambda c: c["category"] == "radius"),
+    ("padding", lambda c: c["category"] == "spacing" and re.fullmatch(r"p[xytrblse]?", c["prefix"])),
+    ("size", lambda c: c["category"] == "sizing"),
+    ("type", lambda c: c["category"] in ("font_size", "font_weight", "font_family", "leading", "tracking")),
+)
+
+
+def api_evidence(items: list[dict]) -> dict:
+    """What the uses of one repeated element have in common and where they differ, read from their classes:
+    the raw material for a component's API. `constant` is what every use writes for a property; `varies`
+    lists, per property, the values written and how often. It reports; it does not decide. Whether a
+    property that varies becomes a prop, stays at the call site or is drift to merge is for the agent and
+    the owner, and so are the prop names."""
+    uses = []
+    for i in items:
+        d = defaultdict(list)
+        for t in i["classes"].split():
+            c = classify_token(t)
+            if not c or c["variants"]:
+                continue  # the resting look at the base breakpoint; states and breakpoints follow their property
+            prop = next((name for name, test in API_PROPERTIES if test(c)), None)
+            if prop and t not in d[prop]:
+                d[prop].append(t)
+        uses.append({k: " ".join(sorted(v)) for k, v in d.items()})
+    constant, varies = {}, []
+    for name, _ in API_PROPERTIES:
+        vals = Counter(u.get(name, "") for u in uses)
+        if len(vals) == 1:
+            if "" not in vals:
+                constant[name] = next(iter(vals))
+        else:
+            varies.append({"property": name, "values": [[v or "none", n] for v, n in vals.most_common()]})
+    return {"uses": len(items), "constant": constant, "varies": varies}
+
+
+def api_line(api: dict) -> str:
+    """`constant: radius rounded-full; varies: fill (bg-panel ×3, none ×1), padding (4 values, none repeats)`."""
+    bits = []
+    if api["constant"]:
+        bits.append("the same in every use: " + ", ".join(f"{k} `{v}`" for k, v in api["constant"].items()))
+    for v in api["varies"]:
+        vals = v["values"]
+        shown = ", ".join(f"`{x}` ×{n}" if x != "none" else f"none ×{n}" for x, n in vals[:4]) + (f", … {len(vals) - 4} more" if len(vals) > 4 else "")
+        bits.append(f"{v['property']} varies ({shown})")
+    return "; ".join(bits)
+
+
+def styled_element(tag: str | None, toks, vis: frozenset) -> bool:
+    """A plain HTML element with a look of its own: at least three classes about paint or type rather than
+    layout (a form label is `text-sm font-medium text-zinc-700`). What it is does not matter; only that it is styled."""
+    if not tag or not tag[0].islower() or tag.lower() in ("html", "body", "main", "svg", "path", "img", "video", "canvas", "iframe") or len(vis) < 3:
+        return False
+    look = [c for c in resting(toks) if c["category"] in ("color", "radius", "border", "ring", "shadow", "font_size", "font_weight", "font_family", "tracking")]
+    return len(look) >= 3
 
 
 def css_rules(text: str) -> list[dict]:
@@ -851,11 +1097,11 @@ def is_toggle(text: str, off: int) -> bool:
     return bool(cm and re.search(r"\?\s*[\"'`][^\"'`]*\b(?:bg|border)-[^\"'`]*[\"'`]\s*:\s*[\"'`][^\"'`]*\b(?:bg|border)-", cm.group(1)))
 
 
-def find_component_candidates(root: str, files: list[str], components: list[dict], project: dict) -> tuple[list[dict], list[dict]]:
+def find_component_candidates(root: str, files: list[str], components: list[dict], project: dict) -> tuple[list[dict], list[dict], list[dict]]:
     """Primitives screens rebuild instead of using a component, and the primitive components that exist.
     Empty on a site with no component framework (plain HTML/CSS): there the CSS class is the component."""
     if not project.get("component_framework"):
-        return [], []
+        return [], [], []
 
     def skip(path):
         return "design-catalog" in path or re.search(r"\.(test|spec|stories)\.", path)
@@ -893,6 +1139,14 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
         """A file of the shared UI library: it implements primitives, it does not rebuild them."""
         return path in existing_files or "/ui/" in "/" + path
 
+    # components that wrap an input and draw its box: named like one, or exported next to the canonical input,
+    # and painting a fill, border or ring themselves. The name alone is not enough: FormControl draws nothing.
+    input_file = existing_by_kind.get("input", {}).get("file")
+    group_names = {c["name"] for c in components
+                   if (INPUT_GROUP_RE.match(c["name"]) or (c["file"] == input_file and c["name"] not in EXISTING_NAMES["input"] and c["kind"] not in ("form", "textarea", "select")))
+                   and component_paints(code.get(c["file"], ""), c["name"])}
+    left_alone = []
+
     # pass 1: uses of each component class on screens, and the elements they sit on. A library file using the
     # class (Button.tsx rendering className="btn") implements it; that is not a use.
     for path, items in attrs.items():
@@ -915,7 +1169,7 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
         c["axis"], c["value"] = variant_of(c["class"], base["visual"] if base is not None and base is not c else None, c["visual"])
 
     headless: dict[str, dict] = {}
-    copies, markup = [], []
+    copies, markup, other = [], [], []
     for path, text in code.items():
         hl = headless_usage(text)
         hl_locals = set()
@@ -949,14 +1203,31 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
                 extra = sorted(vis - c["visual"])
                 copies.append({"of": c["class"], "kind": c["kind"], "file": path, "line": line, "tag": tag, "classes": s[:200], "extra": extra, "missing": sorted(c["visual"] - vis), "colors": [t for t in extra if (classify_token(t) or {}).get("category") == "color"]})
                 continue
-            kind = kind_from_markup(tag, frozenset(toks))
-            if kind and len(vis) >= 4:
+            kind = kind_from_markup(tag, frozenset(toks), open_tag(text, off))
+            if kind in ("input", "textarea", "select"):
+                # an input inside a group component, or one that draws no box itself, is meant to be bare
+                group = enclosing_component(text, off, group_names)
+                if group or bare_input(toks):
+                    left_alone.append({"kind": kind, "file": path, "line": line, "classes": s[:200], "inside": group,
+                                       "reason": f"inside {group}, which draws the box" if group else "draws no box of its own (no fill, border or radius): the box belongs to what wraps it"})
+                    continue
+            look = container_look(tag, toks, open_tag(text, off))
+            if look:
+                markup.append({"kind": "card", "file": path, "line": line, "tag": tag, "classes": s, "visual": vis, **look})
+            elif kind and kind != "card" and len(vis) >= 4:
                 markup.append({"kind": kind, "file": path, "line": line, "tag": tag, "classes": s, "visual": vis})
+            elif kind is None and styled_element(tag, toks, vis):
+                other.append({"kind": "repeated", "file": path, "line": line, "tag": tag, "classes": s, "visual": vis})
 
     # primitives written out by hand in several files, grouped into looks (nearly the same classes = one look)
     inline = []
     for kind in sorted({m["kind"] for m in markup}):
         items = [x for x in markup if x["kind"] == kind]
+        if kind == "card":
+            r = card_source(items)
+            if r:
+                inline.append(r)
+            continue
         fs = sorted({i["file"] for i in items})
         if len(fs) < 2:
             continue
@@ -969,7 +1240,25 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
             else:
                 looks.append({"visual": m["visual"], "items": [m]})
         looks.sort(key=lambda g: -len(g["items"]))
-        inline.append({"kind": kind, "uses": len(items), "files": fs, "looks": len(looks), "classes": Counter(i["classes"] for i in looks[0]["items"]).most_common(1)[0][0][:200], "locations": [f"{i['file']}:{i['line']}" for i in items][:12]})
+        inline.append({"kind": kind, "uses": len(items), "files": fs, "looks": len(looks), "api": api_evidence(items), "classes": Counter(i["classes"] for i in looks[0]["items"]).most_common(1)[0][0][:200], "locations": [f"{i['file']}:{i['line']}" for i in items][:12]})
+
+    # anything else the screens write out the same way in several files, whatever it is: a nav link, a list
+    # row, a section heading. The scan has no word for it; it reports the repetition and leaves the name open.
+    repeated = []
+    groups: list[dict] = []
+    for m in other:
+        for g in groups:
+            if g["tag"] == m["tag"] and len(g["visual"] & m["visual"]) / len(g["visual"] | m["visual"]) >= 0.75:
+                g["items"].append(m)
+                break
+        else:
+            groups.append({"tag": m["tag"], "visual": m["visual"], "items": [m]})
+    groups = [g for g in groups if len(g["items"]) >= 3 and len({i["file"] for i in g["items"]}) >= 2]
+    groups.sort(key=lambda g: -len(g["items"]))
+    for g in groups[:6]:
+        items = g["items"]
+        repeated.append({"kind": "repeated", "tag": g["tag"], "uses": len(items), "files": sorted({i["file"] for i in items}), "looks": 1, "api": api_evidence(items),
+                         "classes": Counter(i["classes"] for i in items).most_common(1)[0][0][:200], "locations": [f"{i['file']}:{i['line']}" for i in items][:12]})
 
     cands: dict[str, dict] = {}
 
@@ -1001,6 +1290,14 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
         k["files"].add(cp["file"])
     for r in inline:
         k = cand(r["kind"], PRIMITIVE_NAMES[r["kind"]])
+        k["uses"] += r["uses"]
+        k["files"] |= set(r["files"])
+        k["sources"].append({"type": "inline", **r})
+    tags = Counter(r["tag"] for r in repeated)
+    seen_tags = Counter()
+    for r in repeated:
+        seen_tags[r["tag"]] += 1
+        k = cand("repeated", f"Repeated <{r['tag']}>" + (f" {seen_tags[r['tag']]}" if tags[r["tag"]] > 1 else ""))
         k["uses"] += r["uses"]
         k["files"] |= set(r["files"])
         k["sources"].append({"type": "inline", **r})
@@ -1046,13 +1343,50 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
         if ex is None:
             w = next((s["wrappers"][0] for s in k["sources"] if s["type"] == "headless" and s["wrappers"]), None)
             ex = {"name": k["name"], "file": w, "usages": 0} if w else None
+        if ex is None and k["kind"] == "icon-button" and "button" in existing_by_kind:
+            # shadcn's way: Button with size="icon". Then the icon buttons written by hand do bypass something
+            b = existing_by_kind["button"]
+            if re.search(r"\bicon\b[\"']?\s*:", code.get(b["file"], "")):
+                ex = {**b, "via": 'size "icon"'}
         k["implemented_in"] = sorted(k.get("implemented_in", ()))
         k["existing"] = ex
         k["action"] = "adopt" if ex else "create"
+        # the app's own name wins; without one the name is a working label for the report, not a decision
+        if ex and ex.get("name") and not ex.get("via"):
+            k["name"] = ex["name"]
+        k["working_name"] = not (ex and not ex.get("via"))
+        words = [f".{x['class']}" for x in k["sources"] if x["type"] == "css-class"] + [x["component"] for x in k["sources"] if x["type"] == "component"] + [x["primitive"] for x in k["sources"] if x["type"] == "headless"] + ([ex["name"]] if ex else [])
+        k["app_words"] = list(dict.fromkeys(words))  # what the code already calls it: the place to look for a name
         k["evidence"] = candidate_evidence(k)
         out.append(k)
     out.sort(key=lambda k: (list(PRIMITIVE_NAMES).index(k["kind"]) if k["kind"] in PRIMITIVE_NAMES else 99, -k["uses"]))
-    return out, library
+    return out, library, left_alone
+
+
+def card_source(items: list[dict]) -> dict | None:
+    """Rounded containers written out by hand, as one source for the Card candidate: the ones that read as
+    cards grouped by the paint classes the code writes (fill, border, shadow), padding and radius kept apart
+    because they usually belong to the call site, and the ones that are probably not cards with the reason.
+    The groups are the app's, not a taxonomy: no look is named here. None when fewer than two files hold one."""
+    kept = [i for i in items if not i["left_out"]]
+    files = sorted({i["file"] for i in kept})
+    if len(files) < 2:
+        return None
+    loc = lambda xs: [f"{i['file']}:{i['line']}" for i in xs]  # noqa: E731
+    top = lambda xs: Counter(i["classes"] for i in xs).most_common(1)[0][0][:200]  # noqa: E731
+    paints = []
+    for paint in dict.fromkeys(i["paint"] for i in kept):
+        xs = [i for i in kept if i["paint"] == paint]
+        paints.append({"paint": paint, "uses": len(xs), "files": sorted({i["file"] for i in xs}), "classes": top(xs),
+                       "paddings": [p for p, _ in Counter(i["padding"] for i in xs).most_common()], "radii": [r for r, _ in Counter(i["radius"] for i in xs).most_common()], "locations": loc(xs)[:12]})
+    paints.sort(key=lambda t: -t["uses"])
+    left = []
+    for reason in LEFT_OUT:
+        xs = [i for i in items if i["left_out"] == reason]
+        if xs:
+            left.append({"reason": reason, "why": LEFT_OUT[reason], "uses": len(xs), "classes": top(xs), "locations": loc(xs)[:12]})
+    return {"kind": "card", "uses": len(kept), "files": files, "looks": len(paints), "api": api_evidence(kept), "paints": paints, "left_out": left, "classes": paints[0]["classes"], "locations": loc(kept)[:12],
+            "containers": [{"file": i["file"], "line": i["line"], "classes": i["classes"][:300], "paint": i["paint"], "left_out": i["left_out"]} for i in items[:80]]}
 
 
 def candidate_evidence(k: dict) -> str:
@@ -1069,8 +1403,21 @@ def candidate_evidence(k: dict) -> str:
     elif css:
         bits.append("classes " + " and ".join(f".{s['class']} ({s['uses']} use{'s' if s['uses'] != 1 else ''} in {len(s['files'])} file{'s' if len(s['files']) != 1 else ''})" for s in css))
     for s in k["sources"]:
-        if s["type"] == "inline":
-            what = {"button": "buttons", "input": "inputs", "textarea": "text areas", "select": "selects", "card": "cards", "badge": "badges"}.get(s["kind"], s["kind"])
+        if s["type"] == "inline" and s["kind"] == "card":
+            n = len(s["files"])
+            ps = s["paints"]
+            written = ", ".join(f"`{t['paint']}` {t['uses']}" for t in ps[:6]) + (f", … {len(ps) - 6} more" if len(ps) > 6 else "")
+            bit = (f"the same card look (`{ps[0]['paint']}`) written out {s['uses']} times in {n} files" if len(ps) == 1 else f"cards written out by hand {s['uses']} times in {n} files, in {len(ps)} looks as the code writes them ({written})")
+            varies = [w for w, k in (("padding", "paddings"), ("radius", "radii")) if len({v for t in ps for v in t[k]}) > 1]
+            if varies:
+                bit += f", {' and '.join(varies)} differ{'s' if len(varies) == 1 else ''} between uses"
+            if s["left_out"]:
+                bit += f"; {sum(x['uses'] for x in s['left_out'])} more rounded containers left out as not cards (" + ", ".join(f"{x['uses']} {x['reason']}" for x in s["left_out"]) + ")"
+            bits.append(bit)
+        elif s["type"] == "inline" and s["kind"] == "repeated":
+            bits.append(f"the same <{s['tag']}> written out {s['uses']} times in {len(s['files'])} files (`{s['classes'][:90]}`); the code has no name for it")
+        elif s["type"] == "inline":
+            what = {"button": "buttons", "icon-button": "icon-only buttons (square, no label)", "input": "inputs", "textarea": "text areas", "select": "selects", "card": "cards", "badge": "badges"}.get(s["kind"], s["kind"])
             bits.append(f"the same {s['kind']} classes written out {s['uses']} times in {len(s['files'])} files" if s["looks"] == 1 else f"{what} written out by hand {s['uses']} times in {len(s['files'])} files, in {s['looks']} different looks")
         elif s["type"] == "component":
             bits.append(f"{s['component']} ({s['file']}, {s['uses']} use{'s' if s['uses'] != 1 else ''}) is a second {s.get('kind', k['kind'])} component")
@@ -1087,7 +1434,10 @@ def candidate_evidence(k: dict) -> str:
         hint = sorted({c for x in cp for c in x["colors"]})
         bits.append(f"{len(cp)} hand-copied variant{'s' if len(cp) != 1 else ''}" + (f" ({', '.join(hint)})" if hint else "") + f" at {', '.join(x['file'] + ':' + str(x['line']) for x in cp[:3])}")
     if k.get("existing") and k["existing"].get("file") and not k.get("implemented_in"):
-        bits.append(f"{k['existing']['name']} already exists at {k['existing']['file']}; these bypass it")
+        ex = k["existing"]
+        bits.append(f"{ex['name']} already has {ex['via']} at {ex['file']}; these bypass it" if ex.get("via") else f"{ex['name']} already exists at {ex['file']}; these bypass it")
+    elif k["kind"] == "icon-button":
+        bits.append("a look of their own, not copies of the labelled button")
     return f"{k['name']}: " + "; ".join(bits)
 
 
@@ -1170,7 +1520,7 @@ def scan(root: str) -> dict:
                 fonts_next.append("local font (next/font/local)")
 
     components = find_components(root, files)
-    candidates, library = find_component_candidates(root, files, components, project)
+    candidates, library, left_alone = find_component_candidates(root, files, components, project)
 
     # categories summary
     by_cat: dict[str, dict] = defaultdict(dict)
@@ -1225,6 +1575,7 @@ def scan(root: str) -> dict:
         "routes": routes,
         "components": components,
         "component_candidates": candidates,
+        "component_left_alone": left_alone,
         "component_library": library,
         "tailwind": {
             "by_category": {cat: dict(sorted(toks.items(), key=lambda kv: -kv[1]["count"])) for cat, toks in by_cat.items()},
@@ -1318,12 +1669,36 @@ def to_markdown(scan_result: dict) -> str:
         a("")
     cands = scan_result.get("component_candidates") or []
     if cands:
-        a("Primitives the screens rebuild instead of using a component (from source, so closed dialogs and unmeasured states count):")
+        a("What the screens write out repeatedly instead of sharing (from source, so closed dialogs and unmeasured states count). These are observations to put to the owner, not components to build:")
         a("")
         for k in cands:
-            a(f"- **{k['evidence']}**. {k['uses']} uses in {len(k['files'])} files; {'move them onto ' + k['existing']['file'] if k['action'] == 'adopt' else 'no component yet'}.")
+            a(f"- **{k['evidence']}**. {k['uses']} uses in {len(k['files'])} files; {'the app has ' + k['existing']['file'] + ' for this' if k['action'] == 'adopt' else 'no component yet'}." + (f" \"{k['name']}\" is a working label, not a name to impose" + (f"; the code calls it {', '.join(w for w in k['app_words'] if w != k['name'])}" if [w for w in k.get("app_words", []) if w != k["name"]] else "") + "." if k.get("working_name") else ""))
     else:
         a("- none: no CSS component classes, repeated class strings or hand-assembled headless primitives")
+    apis = [(k["name"], src["api"]) for k in cands for src in k["sources"] if src["type"] == "inline" and src.get("api") and api_line(src["api"])]
+    if apis:
+        a("")
+        a("What the hand-written uses share and where they differ (the material for each component's API; props and names are for you and the owner to settle):")
+        a("")
+        for name, api in apis:
+            a(f"- {name}: {api_line(api)}")
+    for k in cands:
+        for src in k["sources"]:
+            if src["type"] == "inline" and src["kind"] == "card":
+                a("")
+                a("Card, by the paint classes the code writes (fill, border, shadow). The left-out reasons are guesses; confirm against the screens, see deciding.md:")
+                a("")
+                for t in src["paints"]:
+                    a(f"- `{t['paint']}` ×{t['uses']}" + (f"; paddings {', '.join(t['paddings'])}" if len(t["paddings"]) > 1 else "") + (f"; radii {', '.join(t['radii'])}" if len(t["radii"]) > 1 else "") + f" ({', '.join(t['locations'][:6])}{', …' if t['uses'] > 6 else ''})")
+                for x in src["left_out"]:
+                    a(f"- left out ×{x['uses']}, {x['why']} ({', '.join(x['locations'][:6])}{', …' if x['uses'] > 6 else ''})")
+    alone = scan_result.get("component_left_alone") or []
+    if alone:
+        a("")
+        a("Left alone as intended, not rebuilt primitives:")
+        a("")
+        for x in alone[:20]:
+            a(f"- {x['kind']} at {x['file']}:{x['line']}: {x['reason']}")
     a("")
     a("## Tailwind usage")
     a("")
