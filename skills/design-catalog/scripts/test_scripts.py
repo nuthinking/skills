@@ -122,6 +122,18 @@ class ColorTests(unittest.TestCase):
         names = [h["name"] for h in C.nearest_tailwind(C.parse("#4f46e5"))]
         self.assertIn("indigo-600", names)
 
+    def test_a_pale_grey_never_merges_with_a_pale_tint(self):
+        slate100, indigo50, gray50, zinc50, red50, slate200 = (C.parse(h) for h in ("#f1f5f9", "#eef2ff", "#f9fafb", "#fafafa", "#fef2f2", "#e2e8f0"))
+        self.assertLess(C.delta(slate100, indigo50), 0.03)  # close enough in value to be clustered
+        self.assertFalse(C.compatible(slate100, indigo50))  # and still a grey next to a tint
+        self.assertTrue(C.compatible(gray50, zinc50))  # two greys still merge
+        self.assertTrue(C.grey_like(slate200) and not C.grey_like(red50))  # same chroma: the palette tells them apart
+        self.assertFalse(hasattr(analyze, "is_grey"))  # one grey test, used for merging and for folding
+        groups = [sorted(m["hex"] for m in c["members"]) for c in C.cluster([("#f1f5f9", 6), ("#eef2ff", 12), ("#f9fafb", 5), ("#fafafa", 9)])]
+        self.assertIn(["#f1f5f9"], groups)
+        self.assertIn(["#eef2ff"], groups)
+        self.assertIn(["#f9fafb", "#fafafa"], groups)
+
     def test_cluster_rules(self):
         cl = C.cluster([("#ffffff", 100), ("#f9fafb", 50), ("#fafafa", 20), ("#6b7280", 40), ("#71717a", 30), ("#e5e7eb", 10), ("#e0e7ff", 5), ("#111827", 20), ("#18181b", 10)])
         groups = [sorted(m["hex"] for m in c["members"]) for c in cl]
@@ -313,6 +325,12 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(b["existing"]["file"], "src/components/ui/button.tsx")
         types = {s["type"] for s in b["sources"]}
         self.assertEqual(types, {"inline", "component"})  # page.tsx + login inline buttons, PrimaryButton
+        inline = next(x for x in b["sources"] if x["type"] == "inline")
+        # the file that defines PrimaryButton implements a button there: it is not one more hand-written copy
+        self.assertEqual((inline["uses"], inline["files"]), (2, ["src/app/login/page.tsx", "src/app/page.tsx"]))
+        # breakpoints are counted on every class, also on layout utilities the scan does not classify
+        write(os.path.join(self.tmp, "src/app/grid/page.tsx"), 'export default function G() { return <div className="grid md:grid-cols-4 lg:flex sm:px-6">x</div>; }\n')
+        self.assertEqual(scan_source.scan(self.tmp)["drift_signals"]["breakpoint_variant_uses"], {"md": 1, "lg": 1, "sm": 1})
         self.assertIn("PrimaryButton", b["evidence"])
 
     def test_library_group_and_dialog_family(self):
@@ -628,7 +646,7 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(all(d["action"] == "keep" for d in cards.values()))  # three looks are not three variants to merge
         self.assertNotIn("cards", {g["key"] for g in result["groups"]})
         panel = cards["bg-panel"]
-        self.assertEqual(panel["survivor"]["count"], 4)
+        self.assertEqual(panel["survivor"]["count"], 3)  # the same panel measured again on a phone does not vote twice
         self.assertEqual(sorted(panel["survivor"]["paddings"]), ["24px", "32px"])
         self.assertEqual(set(panel["survivor"]["signature"]), {"background-color"})  # padding and radius are not part of the look
         self.assertIn("Padding differs (24px, 32px): it stays where each card is used. Radius is 24px on all of them.", panel["proposal"])
@@ -645,7 +663,8 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("  - `border border-line`: border 1px #dddcd6; padding 28px; radius 24px; at src/components/Match.tsx:4, src/components/Share.tsx:3", summary)
         self.assertIn("  - From the code, the same in every use: radius `rounded-card`; fill varies", summary)
         self.assertIn("  - left out, fixed or sticky: a bar or overlay, not a card: src/components/Editor.tsx:3", summary)
-        self.assertIn("Counts are per snapshot, not per screen: /match measured", summary.replace("2 viewport widths", "/match measured"))
+        self.assertIn("That is 2 screens; 1 of the snapshots measure one of them again", summary)
+        self.assertIn("Each screen votes once", summary)
         self.assertIn("The containers written in those looks would move onto it, one screen at a time; the left-out ones would not.", u["proposal"])
         # a container with no source line the scan knows is still called by the classes it is written with
         with open(os.path.join(snaps, "home__1280.json")) as fh:
@@ -757,7 +776,6 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertIn("type", keys)
         self.assertIn("spacing", keys)
         self.assertIn("buttons", keys)
-        self.assertIn("cards", keys)
         # grey text values merge into one cluster
         grey = next(d for d in result["decisions"] if d["area"] == "color" and any(m["hex"] == "#6b7280" for m in d["members"]))
         self.assertEqual(grey["action"], "merge")
@@ -777,8 +795,11 @@ class AnalyzeCompareTests(unittest.TestCase):
         # components
         btn = [d for d in result["decisions"] if d["area"] == "button"]
         self.assertTrue(any(len(d["variants"]) == 2 for d in btn))
-        card = next(d for d in result["decisions"] if d["area"] == "card")
-        self.assertEqual(len(card["variants"]), 2)
+        # two cards painted differently are two looks to ask about, never one card with a variant to merge away
+        cards = [d for d in result["decisions"] if d["area"] == "card"]
+        self.assertEqual([(d["action"], len(d["variants"])) for d in cards], [("keep", 1), ("keep", 1)])
+        self.assertNotIn("cards", keys)
+        self.assertEqual({d["family"] for d in cards}, {"bg #ffffff, border 1px #e5e7eb, shadow #0000000d 0px 1px 2px 0px", "bg #ffffff, border 1px #e4e4e7, shadow #0000001a 0px 4px 6px -1px"})
         self.assertTrue(any(d["area"] == "badge" for d in result["decisions"]))
         self.assertTrue(any(d["area"] == "input" for d in result["decisions"]))
         # drift lists colours not in the token file
@@ -828,6 +849,144 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         rc = compare.main([self.snaps, after, "--mapping", os.path.join(out, "proposals.json"), "--out", os.path.join(out, "c.md")])
         self.assertEqual(rc, 1)
+
+    def test_each_screen_votes_once(self):
+        # the tasks screen measured again after a click and on a phone must not vote three times for its values
+        out = os.path.join(self.tmp, ".design-catalog")
+        once = analyze.analyze(self.snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=False)
+        with open(os.path.join(self.snaps, "tasks__1280.json")) as fh:
+            tasks = json.load(fh)
+        again = json.loads(json.dumps(tasks))
+        again["label"] = "tasks-filtered__1280"
+        again["styles"].append(dict(again["styles"][5], color="rgb(79, 70, 229)"))  # one element changed by the click
+        again["elements"][5]["s"] = len(again["styles"]) - 1
+        phone = json.loads(json.dumps(tasks))
+        phone["label"], phone["viewport"] = "tasks__390", {"width": 390, "height": 844}
+        for e in phone["elements"]:
+            e["r"] = [8, e["r"][1] * 2, min(e["r"][2], 374), e["r"][3] * 2]  # wrapped and moved, styled the same
+        for snap in (again, phone):
+            with open(os.path.join(self.snaps, snap["label"] + ".json"), "w") as fh:
+                json.dump(snap, fh)
+        screens = {sc.name: sc for sc in analyze.load_screens(self.snaps)}
+        self.assertEqual({n: (len(sc.voters), sc.repeat_of) for n, sc in screens.items()},
+                         {"home__1280": (8, None), "tasks__1280": (9, None), "tasks-filtered__1280": (1, "tasks__1280"), "tasks__390": (0, "tasks__1280")})
+        thrice = analyze.analyze(self.snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=False)
+        pick = lambda r: sorted((d["area"], d.get("family"), json.dumps(d.get("survivor"), sort_keys=True, default=str)) for d in r["decisions"] if d["area"] in ("button", "input", "card", "badge", "heading", "font_size", "radius", "spacing"))  # noqa: E731
+        self.assertEqual(pick(once), pick(thrice))  # the same recommendations, however often a screen was measured
+        grey = lambda r: next(d for d in r["decisions"] if d["area"] == "color" and any(m["hex"] == "#71717a" for m in d["members"]))  # noqa: E731
+        self.assertEqual(grey(once)["count"], grey(thrice)["count"])
+        with open(os.path.join(out, "summary.md"), encoding="utf-8") as fh:
+            self.assertIn("That is 2 screens; 2 of the snapshots measure one of them again", fh.read())
+
+    def test_heading_size_most_screens_use_wins(self):
+        # 24px on four screens in different weights and colours, 30px and 28px on one each: 24px is the title size
+        snaps = os.path.join(self.tmp, "titles", "snapshots")
+        os.makedirs(snaps)
+        looks = [("a", "24px", "600", "rgb(16, 24, 40)"), ("b", "24px", "700", "rgb(24, 24, 27)"), ("c", "24px", "700", "rgb(15, 23, 42)"), ("d", "24px", "600", "rgb(24, 24, 27)"), ("e", "30px", "700", "rgb(16, 24, 40)"), ("f", "28px", "600", "rgb(24, 24, 27)")]
+        for name, size, weight, colour in looks:
+            styles = [{"background-color": "rgb(255, 255, 255)", "color": "rgb(24, 24, 27)", "font-family": "Geist", "font-size": "16px", "font-weight": "400", "display": "block"},
+                      dict(BASE_TEXT, **{"font-size": size, "font-weight": weight, "color": colour}), dict(BASE_TEXT)]
+            els = [el(0, -1, "body", "body", [0, 0, 1280, 800], "", 0), el(1, 0, "h1", "body > h1", [40, 40, 400, 36], "Title " + name, 1), el(2, 0, "p", "body > p", [40, 90, 400, 20], "Text", 2)]
+            if name == "e":  # the odd one out is also the screen with the most headings on it
+                els += [el(3 + i, 0, "h1", f"body > h1:nth-of-type({i + 2})", [40, 140 + i * 50, 400, 36], f"More {i}", 1) for i in range(3)]
+            with open(os.path.join(snaps, f"{name}__1280.json"), "w") as fh:
+                json.dump(snapshot(f"{name}__1280", "/" + name, els, styles), fh)
+        result = analyze.analyze(snaps, None, os.path.join(self.tmp, "titles"), 0.03, "Test", [], html=False)
+        h1 = next(d for d in result["decisions"] if d["area"] == "heading" and d["level"] == "h1")
+        self.assertEqual(h1["survivor"]["size"], 24.0)
+        self.assertIn("24px is its size on 4 of 6 screens", h1["proposal"])
+        self.assertEqual(h1["members"][0]["size"], 24.0)  # the survivor is listed first; compare.py reads it from `survivor`
+        # the same titles on a phone, each smaller on purpose (text-xl md:text-2xl): no extra votes, no new looks
+        for name, size, weight, colour in looks:
+            with open(os.path.join(snaps, f"{name}__1280.json")) as fh:
+                phone = json.load(fh)
+            phone["label"], phone["viewport"] = f"{name}__390", {"width": 390, "height": 844}
+            phone["styles"][1] = dict(phone["styles"][1], **{"font-size": "20px"})
+            with open(os.path.join(snaps, f"{name}__390.json"), "w") as fh:
+                json.dump(phone, fh)
+        again = analyze.analyze(snaps, None, os.path.join(self.tmp, "titles"), 0.03, "Test", [], html=False)
+        h1b = next(d for d in again["decisions"] if d["area"] == "heading" and d["level"] == "h1")
+        self.assertEqual((h1b["survivor"], len(h1b["members"])), (h1["survivor"], len(h1["members"])))
+        self.assertIn("24px is its size on 4 of 6 screens", h1b["proposal"])
+        self.assertNotIn("__390", h1b["proposal"])
+
+    def test_selectable_chips_are_not_buttons(self):
+        # a filter chip: the code writes both states in one class attribute; a tab carries a role; a toggle a pressed state
+        chip = 'className={`rounded-full border px-3 py-1 text-sm font-medium ${on ? "border-indigo-600 bg-indigo-600 text-white" : "border-zinc-200 bg-white text-zinc-600"}`}'
+        write(os.path.join(self.tmp, "src/app/tasks/filters.tsx"), f'export function Filters({{ on }}: any) {{ return <div><button type="button" {chip}>All</button></div>; }}\n')
+        scan_source.main([self.tmp, "--quiet"])
+        out = os.path.join(self.tmp, ".design-catalog")
+        with open(os.path.join(out, "scan.json")) as fh:
+            scan = json.load(fh)
+        toggles = [x for x in scan["component_left_alone"] if x["kind"] == "toggle"]
+        self.assertEqual([(x["file"], x["line"], x["components"]) for x in toggles], [("src/app/tasks/filters.tsx", 1, ["Filters"])])
+        self.assertIn("Selectable, not buttons (1:", scan_source.to_markdown(scan))
+        self.assertNotIn("- toggle at", scan_source.to_markdown(scan))  # listed apart, so they cannot crowd out the bare inputs
+        self.assertIn("not a button", toggles[0]["reason"])
+        with open(os.path.join(self.snaps, "tasks__1280.json")) as fh:
+            tasks = json.load(fh)
+        base = {"font-family": "Geist", "font-size": "14px", "font-weight": "500", "padding-top": "4px", "padding-bottom": "4px", "padding-left": "12px", "padding-right": "12px", "border-radius": "9999px", "border-width": "1px", "display": "inline-flex"}
+        n = len(tasks["styles"])
+        tasks["styles"] += [dict(base, **{"color": "rgb(255, 255, 255)", "background-color": "rgb(79, 70, 229)", "border-color": "rgb(79, 70, 229)"}),
+                            dict(base, **{"color": "rgb(82, 82, 91)", "background-color": "rgb(255, 255, 255)", "border-color": "rgb(228, 228, 231)"})]
+        i = len(tasks["elements"])
+        tasks["elements"] += [
+            el(i, 0, "button", "body > div.f > button", [40, 520, 60, 30], "All", n, rc=["Filters", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
+            el(i + 1, 0, "button", "body > div.f > button:nth-of-type(2)", [110, 520, 70, 30], "Open", n + 1, rc=["Filters", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-zinc-200 bg-white text-zinc-600"),
+            # a plain button elsewhere that happens to be written with the selected chip's exact classes: still a button
+            el(i + 4, 0, "button", "body > form > button", [40, 600, 80, 30], "Subscribe", n, rc=["Newsletter", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
+            el(i + 5, 0, "button", "body > footer > button", [40, 640, 80, 30], "Send", n, cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
+            el(i + 2, 0, "button", "body > div.t > button", [40, 560, 70, 30], "Board", n + 1, role="tab"),
+            el(i + 3, 0, "button", "body > div.t > button:nth-of-type(2)", [120, 560, 70, 30], "Bold", n + 1, tg=True),
+        ]
+        with open(os.path.join(self.snaps, "tasks__1280.json"), "w") as fh:
+            json.dump(tasks, fh)
+        result = analyze.analyze(self.snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=False)
+        buttons = {d["family"]: d for d in result["decisions"] if d["area"] == "button"}
+        sel = buttons["selectable"]
+        self.assertEqual((sel["action"], sum(v["count"] for v in sel["variants"])), ("keep", 4))
+        self.assertIn("Not buttons: something you select", sel["proposal"])
+        # the chips add no look to any real button family and are in no question about buttons
+        self.assertFalse(any(t in ("All", "Open", "Board", "Bold") for f, d in buttons.items() if f != "selectable" for v in d["variants"] for t in v["texts"]))
+        real = [t for f, d in buttons.items() if f != "selectable" for v in d["variants"] for t in v["texts"]]
+        self.assertIn("Subscribe", real)  # same classes, another component: a button
+        self.assertIn("Send", real)  # same classes, no component name known: not enough to call it a chip
+        self.assertNotIn("Subscribe", [t for v in sel["variants"] for t in v["texts"]])
+        self.assertFalse(any(sel["id"] in g["decisions"] for g in result["groups"]))
+
+    def test_same_job_values_are_asked_about_not_merged(self):
+        # two pale warning backgrounds too far apart to merge, a full green with its faded step, and two shadows
+        snaps = os.path.join(self.tmp, "ask", "snapshots")
+        os.makedirs(snaps)
+        note = lambda bg, fg: dict(BASE_TEXT, **{"background-color": bg, "color": fg, "padding-left": "12px", "padding-right": "12px"})  # noqa: E731
+        box = lambda shadow: {"background-color": "rgb(255, 255, 255)", "color": "rgb(24, 24, 27)", "font-size": "16px", "font-weight": "400", "border-radius": "12px", "padding-top": "24px", "padding-left": "24px", "box-shadow": shadow, "display": "block"}  # noqa: E731
+        styles = [{"background-color": "rgb(255, 255, 255)", "color": "rgb(24, 24, 27)", "font-family": "Geist", "font-size": "16px", "font-weight": "400", "display": "block"},
+                  note("rgb(254, 243, 198)", "rgb(146, 64, 14)"), note("rgb(255, 251, 235)", "rgb(146, 64, 14)"),
+                  note("rgb(45, 190, 98)", "rgb(255, 255, 255)"), note("rgb(153, 221, 178)", "rgb(24, 24, 27)"),
+                  box("rgba(0, 0, 0, 0.1) 0px 1px 3px 0px"), box("rgba(0, 0, 0, 0.1) 0px 4px 6px -1px"), dict(BASE_TEXT)]
+        els = [el(0, -1, "body", "body", [0, 0, 1280, 900], "", 0)]
+        for n, (s_i, txt) in enumerate([(1, "Due soon"), (1, "Due today"), (1, "Overdue"), (2, "Heads up"), (3, "Done"), (3, "Shipped"), (4, "Paused"), (4, "Later")]):
+            els.append(el(len(els), 0, "p", f"body > p:nth-of-type({n + 1})", [40, 40 + n * 30, 300, 24], txt, s_i))
+        for n, s_i in enumerate([5, 5, 5, 6, 6]):
+            i = len(els)
+            els.append(el(i, 0, "div", f"body > div:nth-of-type({n + 1})", [40, 320 + n * 110, 400, 100], "", s_i))
+            els += [el(i + 1, i, "h3", f"body > div:nth-of-type({n + 1}) > h3", [64, 344 + n * 110, 100, 24], "Card", 7), el(i + 2, i, "p", f"body > div:nth-of-type({n + 1}) > p", [64, 372 + n * 110, 100, 20], "Text", 7)]
+        with open(os.path.join(snaps, "home__1280.json"), "w") as fh:
+            json.dump(snapshot("home__1280", "/", els, styles), fh)
+        result = analyze.analyze(snaps, None, os.path.join(self.tmp, "ask"), 0.03, "Test", [], html=True)
+        asked = {g["key"]: g for g in result["groups"] if g.get("question")}
+        self.assertEqual(set(asked), {"hue-warning", "shadows"})  # the green and its faded step are a scale: not asked
+        self.assertIn("warning has 2 pale backgrounds (#fef3c6 3×, #fffbeb 1×)", asked["hue-warning"]["proposal"])
+        self.assertIn("no change is proposed", asked["hue-warning"]["proposal"])
+        by_id = {d["id"]: d for d in result["decisions"]}
+        self.assertEqual({by_id[i]["action"] for i in asked["hue-warning"]["decisions"]}, {"keep"})  # asked, not merged
+        self.assertIn("2 shadows remain in use", asked["shadows"]["proposal"])
+        self.assertEqual(asked["shadows"]["decisions"], [])
+        with open(os.path.join(self.tmp, "ask", "summary.md"), encoding="utf-8") as fh:
+            summary = fh.read()
+        self.assertIn("Warning: several values for one job** (a question; no change proposed)", summary)
+        self.assertEqual([d["action"] for d in result["decisions"] if d["area"] == "card"], ["keep", "keep"])  # two shadows are two looks, not one family
+        self.assertNotIn("Status colours", summary)
 
     def test_contrast_decisions_and_compare(self):
         snaps = os.path.join(self.tmp, "contrast", "snapshots")
@@ -959,6 +1118,19 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertIn("## Decisions not understood (8)", md)
         self.assertIn("R9 skipped: a radius decision needs `from` and `to`", md)
         self.assertEqual(compare.main([self.snaps, after, "--mapping", os.path.join(out, "missing.json")]), 2)
+
+    def test_one_value_in_a_group_can_be_kept(self):
+        # the group is approved, but one member was put there wrongly: it stays, the rest still merges
+        group = {"decisions": [{"id": "C3", "area": "color", "survivor": "rgb(229, 231, 235)", "approved": True,
+                                "members": [{"value": "rgb(229, 231, 235)"}, {"value": "rgb(228, 228, 231)"}, {"value": "rgb(241, 245, 249)", "keep": True}]},
+                               {"id": "B1", "area": "button", "approved": True, "survivor": {"signature": {"border-radius": "8px"}},
+                                "variants": [{"signature": {"border-radius": "8px"}}, {"signature": {"border-radius": "12px"}}, {"signature": {"border-radius": "10px"}, "keep": True}]}]}
+        m = compare.Mapping(group, False)
+        self.assertEqual(m.warnings, [])
+        self.assertEqual(m.color_ok("rgb(228, 228, 231)", "rgb(229, 231, 235)"), "C3")
+        self.assertIsNone(m.color_ok("rgb(241, 245, 249)", "rgb(229, 231, 235)"))  # changing the kept one is not approved
+        self.assertEqual(m.length_ok("radius", "12px", "8px"), "B1")
+        self.assertIsNone(m.length_ok("radius", "10px", "8px"))
 
     def test_shadow_spellings_compare_equal(self):
         n = compare.norm_shadow

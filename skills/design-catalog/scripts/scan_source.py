@@ -1134,6 +1134,12 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
             library.append({"kind": kind, "name": hits[0]["name"], "file": hits[0]["file"], "usages": hits[0]["usages"]})
     existing_by_kind = {x["kind"]: x for x in library}
     existing_files = {x["file"] for x in library}
+    # a file that defines a component of a kind (PrimaryButton.tsx) implements it there: reported as a second
+    # component, not also as one more hand-written copy
+    defines = defaultdict(set)
+    for c in components:
+        if c["kind"] and c["usages"]:
+            defines[c["file"]].add(c["kind"])
 
     def in_library(path):
         """A file of the shared UI library: it implements primitives, it does not rebuild them."""
@@ -1189,7 +1195,13 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
             if tag and tag.split(".")[0] in hl_locals:
                 continue  # part of a headless primitive: reported with its structure
             if is_toggle(text, off):
-                continue  # a selectable chip or tab: a different job from a button
+                # a selectable chip or tab: a different job from a button. Recorded so the measured side can
+                # leave it out of the button looks too.
+                if tag and (tag.lower() in ("button", "a", "li", "div", "span", "label") or tag.endswith("Link")):
+                    # the components this file declares: the measured side only trusts a class match inside one of them
+                    left_alone.append({"kind": "toggle", "file": path, "line": line, "classes": s[:300], "inside": None, "components": sorted(set(re.findall(r"\b(?:function|const|let)\s+([A-Z]\w*)", text))),
+                                       "reason": "selectable (a pressed or selected state, or classes that switch between two looks): a chip, tab or switch, not a button"})
+                continue
             vis = visual_set(toks)
             best = None
             for c in css_classes:
@@ -1215,6 +1227,8 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
             if look:
                 markup.append({"kind": "card", "file": path, "line": line, "tag": tag, "classes": s, "visual": vis, **look})
             elif kind and kind != "card" and len(vis) >= 4:
+                if kind.replace("icon-", "") in defines.get(path, ()):
+                    continue
                 markup.append({"kind": kind, "file": path, "line": line, "tag": tag, "classes": s, "visual": vis})
             elif kind is None and styled_element(tag, toks, vis):
                 other.append({"kind": "repeated", "file": path, "line": line, "tag": tag, "classes": s, "visual": vis})
@@ -1485,12 +1499,19 @@ def scan(root: str) -> dict:
                 if len(e["locations"]) < 8:
                     e["locations"].append(f"{path}:{line}" + (f" ({prop})" if prop else ""))
 
+    breakpoints = Counter()
     for f in files:
         path = rel(root, f)
         ext = os.path.splitext(f)[1].lower()
         text = read(f)
         if not text:
             continue
+        if ext in CODE_EXT:
+            for cls, _, _, _ in class_strings(text):
+                for tok in cls.split():
+                    for v in split_variants(tok)[0]:
+                        if v in BREAKPOINTS or v.startswith(("max-", "min-")):
+                            breakpoints[v] += 1
         if ext in STYLE_EXT:
             if "@theme" in text:
                 v4_theme_files.append(path)
@@ -1602,7 +1623,7 @@ def scan(root: str) -> dict:
             "arbitrary_color_uses": arbitrary_colors,
             "inline_style_count": len(inline),
             "dark_variant_uses": variants.get("dark", 0),
-            "breakpoint_variant_uses": {k: v for k, v in variants.items() if k in ("sm", "md", "lg", "xl", "2xl") or k.startswith("max-") or k.startswith("min-")},
+            "breakpoint_variant_uses": dict(breakpoints.most_common()),
             "state_variant_uses": {k: v for k, v in variants.items() if k in ("hover", "focus", "focus-visible", "active", "disabled", "group-hover", "focus-within", "aria-selected", "data-[state=open]")},
         },
     }
@@ -1692,13 +1713,19 @@ def to_markdown(scan_result: dict) -> str:
                     a(f"- `{t['paint']}` ×{t['uses']}" + (f"; paddings {', '.join(t['paddings'])}" if len(t["paddings"]) > 1 else "") + (f"; radii {', '.join(t['radii'])}" if len(t["radii"]) > 1 else "") + f" ({', '.join(t['locations'][:6])}{', …' if t['uses'] > 6 else ''})")
                 for x in src["left_out"]:
                     a(f"- left out ×{x['uses']}, {x['why']} ({', '.join(x['locations'][:6])}{', …' if x['uses'] > 6 else ''})")
-    alone = scan_result.get("component_left_alone") or []
+    alone = [x for x in scan_result.get("component_left_alone") or [] if x["kind"] != "toggle"]
+    toggles = [x for x in scan_result.get("component_left_alone") or [] if x["kind"] == "toggle"]
     if alone:
         a("")
         a("Left alone as intended, not rebuilt primitives:")
         a("")
         for x in alone[:20]:
             a(f"- {x['kind']} at {x['file']}:{x['line']}: {x['reason']}")
+        if len(alone) > 20:
+            a(f"- ... {len(alone) - 20} more in the JSON")
+    if toggles:
+        a("")
+        a(f"Selectable, not buttons ({len(toggles)}: a pressed or selected state, or classes that switch between two looks): " + ", ".join(f"{x['file']}:{x['line']}" for x in toggles[:12]) + (", …" if len(toggles) > 12 else "") + ".")
     a("")
     a("## Tailwind usage")
     a("")

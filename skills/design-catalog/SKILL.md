@@ -105,7 +105,7 @@ Someone asks whether the app still follows its design system, or you suspect dri
 - Contrast is judged against the element's own and its ancestors' painted backgrounds. Text over images or gradients, and text placed over something that is not its ancestor, is not checked; the summary says how many. Disabled or faded text is exempt, as WCAG allows.
 - Snapshots see the resting state. Hover, focus, open menus and dialogs need to be triggered (a steps file, or by hand with a filter) or checked by eye; say which you did. The scan finds closed dialogs in the source either way.
 - A comparison is only evidence if two measurements of unchanged code are identical. Elements left out as unstable are a known gap: name them.
-- Counts include every list row. Say "the project card, rendered six times", not "six cards".
+- Counts include every list row. Say "the project card, rendered six times", not "six cards". A screen measured several times (another viewport, a state) votes once for the most used value.
 - When the scan and the snapshots disagree (a class in the source never appears on screen), the code path is dead or unreached; note it, do not count it.
 - Without a browser, work from the scan alone and say that colours were not measured and nothing was visually verified.
 - Leave no traces: stop servers you started, revert lockfiles an install rewrote, keep `.design-catalog/` out of git.

@@ -114,7 +114,7 @@ The first screen opens a dialog and measures only the dialog. The second signs i
 
 Two things keep a steps snapshot from distorting the analysis:
 
-- **A state of a screen that is already measured counts that whole screen again.** Every snapshot in the folder is analysed as a screen, so `/tasks` plus `/tasks` with a filter chip clicked doubles every value on `/tasks`, and a look seen on one screen can come out as the most used. Give such a snapshot a `filter` for the part that changed (the dialog, the form step, the opened menu), or keep it out of the analysed folder with `--out` and use it only for the before/after comparison. The summary says when a path was measured more than once at one size.
+- **Each screen votes once.** "The most used value" is counted per screen, not per snapshot. When a path is measured more than once (a second viewport, a state reached by steps), the plain measurement at the widest viewport counts in full, and in every other snapshot of that path only what is new or styled differently counts: the opened dialog, the selected chip, a padding that changes on a phone. A heading that is smaller at another viewport width is the same title sized on purpose, so it is not listed as another look. So measuring a screen more carefully does not make its values look more popular. The summary says how many snapshots were repeats and how much of each counted. A `filter` on a state's snapshot is still worth using: it keeps the file small and the comparison focused.
 - **Focus is dropped before a snapshot**, so a field that was typed into is measured at rest, not with its focus ring. To measure the focus state on purpose, set `"keepFocus": true` on the snapshot and give it a `filter` for that field.
 
 A screen may set `viewport` (one `"WxH"` or a list); without it the `--viewport` values apply. Each screen runs in a fresh browser context, so a cookie set for one never leaks into the next. A step that fails stops its screen and the run exits 1, naming the step: nothing is measured in a state that was not reached. A click on something covered (a fixed bar over a button at the bottom of the page) is reported as covered instead of landing on the wrong element.
@@ -165,14 +165,14 @@ Outputs in `.design-catalog/`:
 - `proposals.json`: the decisions with `approved: null`. You fill in `approved`, `name` and `note` as the user answers; `compare.py` reads the approved ones. Running the analysis again writes a new one with new IDs; a file that already holds answers or notes is kept beside it under a dated name, and the answers have to be copied back by hand. So add missing screens before you start recording answers.
 - `drift.md` / `drift.json` with `--allowed`.
 
-The colour threshold (`--threshold`, default 0.03 in OKLab) merges values a person would not tell apart in a UI. Lower it to 0.02 if the app has a deliberately fine grey scale; raise to 0.04 for a very drifted app. White and black never merge with neighbours; a tint never merges with a grey; two pale tints of different hue never merge.
+The colour threshold (`--threshold`, default 0.03 in OKLab) merges values a person would not tell apart in a UI. Lower it to 0.02 if the app has a deliberately fine grey scale; raise to 0.04 for a very drifted app. White and black never merge with neighbours; a tint never merges with a grey, however pale both are (a value that is exactly a Tailwind grey, such as `slate-100`, counts as a grey even with a blue cast); two pale tints of different hue never merge.
 
 ## 5. Read the report before showing it
 
 Check that the clusters make sense for this app. Typical corrections:
 
 - A colour named `primary-soft` is really a selected-row background, or `warning` is the brand orange: rename in `proposals.json` (`name`) before the user sees the report, so the conversation uses the app's vocabulary.
-- A "button family" is a switch or an icon button: the analyser separates those, but check.
+- A "button family" is a switch, an icon button or something selectable (a filter chip, a tab): the analyser separates those and leaves them out of the button looks, but check. It knows a chip from a pressed or selected state or a tab or option role. Without those it goes by the scan having seen the classes switch between two looks, and only for elements inside a component of that chip's file, because a chip's selected state often reuses the primary button's colours. So a chip with no `aria-pressed` in a production build (no component names) is still counted as a button: move it out by hand.
 - The Card item groups rounded containers by the looks the code writes and lists the ones it leaves out. The left-out reasons are guesses from padding, position and nesting. Open the screens and move what is wrong before asking ([deciding.md](deciding.md), *Cards*).
 - Counts include every list row; a value used 40 times on one screen may be one component rendered 40 times. The report says which component.
 - A screen you forgot shows up as a gap (for example no danger button measured because the delete flow was not opened). Snapshot it and re-run.

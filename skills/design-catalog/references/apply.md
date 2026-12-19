@@ -61,6 +61,7 @@ Owners reshape proposals in conversation: "use a three-level shadow scale instea
 - **Sizes** (`font_size`, `radius`, `spacing`) as px: `13`, `"13px"`, `"0.8125rem"`.
 - **Shadows** as `box-shadow` values in any spelling, `"none"` for no shadow: `{ "area": "shadow", "from": ["0 10px 30px rgb(0 0 0 / 0.08)", "0 12px 30px rgb(0 0 0 / 0.12)"], "to": "0 12px 30px rgb(0 0 0 / 0.1)" }` folds two shadows into one level of a new scale.
 - **Changing a generated decision** instead of adding one: set `to` on a colour decision (`C…`) to replace its survivor, or on a contrast decision (`A…`) to name another fix. Do not edit its other fields.
+- **Holding one value back** from an approved group: `"keep": true` on that entry of the decision's `members` or `variants`. It stays as it is; the rest merges; changing it is reported as unapproved.
 - **Renames change nothing on screen** and need no decision here: a new grey scale whose steps keep today's exact values, role names on top of it. Record those in the group's `note` and in `DESIGN.md`.
 
 A decision covers every element that goes from `from` to `to`, on every screen. When the owner approved it for one place only ("only the footer"), say so in `note` and check in `compare.md` that the approved changes are in that place and nowhere else.
