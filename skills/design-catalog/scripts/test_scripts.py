@@ -128,6 +128,7 @@ class ColorTests(unittest.TestCase):
         self.assertFalse(C.compatible(slate100, indigo50))  # and still a grey next to a tint
         self.assertTrue(C.compatible(gray50, zinc50))  # two greys still merge
         self.assertTrue(C.grey_like(slate200) and not C.grey_like(red50))  # same chroma: the palette tells them apart
+        self.assertFalse(hasattr(analyze, "is_grey"))  # one grey test, used for merging and for folding
         groups = [sorted(m["hex"] for m in c["members"]) for c in C.cluster([("#f1f5f9", 6), ("#eef2ff", 12), ("#f9fafb", 5), ("#fafafa", 9)])]
         self.assertIn(["#f1f5f9"], groups)
         self.assertIn(["#eef2ff"], groups)
@@ -895,6 +896,19 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertEqual(h1["survivor"]["size"], 24.0)
         self.assertIn("24px is its size on 4 of 6 screens", h1["proposal"])
         self.assertEqual(h1["members"][0]["size"], 24.0)  # the survivor is listed first; compare.py reads it from `survivor`
+        # the same titles on a phone, each smaller on purpose (text-xl md:text-2xl): no extra votes, no new looks
+        for name, size, weight, colour in looks:
+            with open(os.path.join(snaps, f"{name}__1280.json")) as fh:
+                phone = json.load(fh)
+            phone["label"], phone["viewport"] = f"{name}__390", {"width": 390, "height": 844}
+            phone["styles"][1] = dict(phone["styles"][1], **{"font-size": "20px"})
+            with open(os.path.join(snaps, f"{name}__390.json"), "w") as fh:
+                json.dump(phone, fh)
+        again = analyze.analyze(snaps, None, os.path.join(self.tmp, "titles"), 0.03, "Test", [], html=False)
+        h1b = next(d for d in again["decisions"] if d["area"] == "heading" and d["level"] == "h1")
+        self.assertEqual((h1b["survivor"], len(h1b["members"])), (h1["survivor"], len(h1["members"])))
+        self.assertIn("24px is its size on 4 of 6 screens", h1b["proposal"])
+        self.assertNotIn("__390", h1b["proposal"])
 
     def test_selectable_chips_are_not_buttons(self):
         # a filter chip: the code writes both states in one class attribute; a tab carries a role; a toggle a pressed state
@@ -905,7 +919,9 @@ class AnalyzeCompareTests(unittest.TestCase):
         with open(os.path.join(out, "scan.json")) as fh:
             scan = json.load(fh)
         toggles = [x for x in scan["component_left_alone"] if x["kind"] == "toggle"]
-        self.assertEqual([(x["file"], x["line"]) for x in toggles], [("src/app/tasks/filters.tsx", 1)])
+        self.assertEqual([(x["file"], x["line"], x["components"]) for x in toggles], [("src/app/tasks/filters.tsx", 1, ["Filters"])])
+        self.assertIn("Selectable, not buttons (1:", scan_source.to_markdown(scan))
+        self.assertNotIn("- toggle at", scan_source.to_markdown(scan))  # listed apart, so they cannot crowd out the bare inputs
         self.assertIn("not a button", toggles[0]["reason"])
         with open(os.path.join(self.snaps, "tasks__1280.json")) as fh:
             tasks = json.load(fh)
@@ -915,8 +931,11 @@ class AnalyzeCompareTests(unittest.TestCase):
                             dict(base, **{"color": "rgb(82, 82, 91)", "background-color": "rgb(255, 255, 255)", "border-color": "rgb(228, 228, 231)"})]
         i = len(tasks["elements"])
         tasks["elements"] += [
-            el(i, 0, "button", "body > div.f > button", [40, 520, 60, 30], "All", n, cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
-            el(i + 1, 0, "button", "body > div.f > button:nth-of-type(2)", [110, 520, 70, 30], "Open", n + 1, cls="rounded-full border px-3 py-1 text-sm font-medium border-zinc-200 bg-white text-zinc-600"),
+            el(i, 0, "button", "body > div.f > button", [40, 520, 60, 30], "All", n, rc=["Filters", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
+            el(i + 1, 0, "button", "body > div.f > button:nth-of-type(2)", [110, 520, 70, 30], "Open", n + 1, rc=["Filters", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-zinc-200 bg-white text-zinc-600"),
+            # a plain button elsewhere that happens to be written with the selected chip's exact classes: still a button
+            el(i + 4, 0, "button", "body > form > button", [40, 600, 80, 30], "Subscribe", n, rc=["Newsletter", "TasksPage"], cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
+            el(i + 5, 0, "button", "body > footer > button", [40, 640, 80, 30], "Send", n, cls="rounded-full border px-3 py-1 text-sm font-medium border-indigo-600 bg-indigo-600 text-white"),
             el(i + 2, 0, "button", "body > div.t > button", [40, 560, 70, 30], "Board", n + 1, role="tab"),
             el(i + 3, 0, "button", "body > div.t > button:nth-of-type(2)", [120, 560, 70, 30], "Bold", n + 1, tg=True),
         ]
@@ -929,6 +948,10 @@ class AnalyzeCompareTests(unittest.TestCase):
         self.assertIn("Not buttons: something you select", sel["proposal"])
         # the chips add no look to any real button family and are in no question about buttons
         self.assertFalse(any(t in ("All", "Open", "Board", "Bold") for f, d in buttons.items() if f != "selectable" for v in d["variants"] for t in v["texts"]))
+        real = [t for f, d in buttons.items() if f != "selectable" for v in d["variants"] for t in v["texts"]]
+        self.assertIn("Subscribe", real)  # same classes, another component: a button
+        self.assertIn("Send", real)  # same classes, no component name known: not enough to call it a chip
+        self.assertNotIn("Subscribe", [t for v in sel["variants"] for t in v["texts"]])
         self.assertFalse(any(sel["id"] in g["decisions"] for g in result["groups"]))
 
     def test_same_job_values_are_asked_about_not_merged(self):

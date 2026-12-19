@@ -90,20 +90,6 @@ def color_key(value: str) -> str:
     return C.to_hex(c) if c else value
 
 
-GREY_FAMILIES = ("gray", "zinc", "slate", "neutral", "stone", "mauve", "mist", "olive", "taupe")
-
-
-def is_grey(cl: dict) -> bool:
-    """A grey, even a cool or warm one: next to no chroma, or a value of one of Tailwind's grey palettes
-    (slate-100 has a blue cast and is still a grey). Pale tints of a real colour are not."""
-    if C.to_oklch(cl["parsed"])[1] < 0.008:
-        return True
-    for m in cl.get("members", [])[:1]:
-        for t in m.get("tailwind", [])[:1]:
-            return t.split("-")[0] in GREY_FAMILIES
-    return False
-
-
 def hue_group_name(h: float) -> str:
     if h >= 345 or h < 36:
         return "danger"
@@ -137,6 +123,8 @@ class Screen:
             self.children[e.get("p", -1)].append(e["i"])
         self.voters = self.elements  # set by one_vote_per_screen() once every snapshot is loaded
         self.repeat_of = None
+        self.page = self.name  # the plain measurement of this screen: what "on N screens" counts
+        self.resized = False  # a repeat at another viewport width: what differs in it is responsive design
         self.png = next((p for p in (os.path.splitext(path)[0] + ".png",) if os.path.exists(p)), None)
         # what is painted behind the collected root: the collector records it; older snapshots assume the
         # default white canvas in light mode and leave dark mode unchecked
@@ -232,6 +220,8 @@ def one_vote_per_screen(screens: list[Screen]) -> None:
             keys = [(e.get("sel"), json.dumps(sc.style(e), sort_keys=True)) for e in sc.elements]
             sc.voters = [e for e, k in zip(sc.elements, keys) if k not in seen] if n else list(sc.elements)
             sc.repeat_of = same[0].name if n else None
+            sc.page = same[0].name
+            sc.resized = bool(n) and (sc.viewport or {}).get("width") != (same[0].viewport or {}).get("width")
             seen.update(keys)
 
 
@@ -548,7 +538,7 @@ def analyze_colors(screens: list[Screen], scan, tokens: dict, threshold: float, 
         base = by_name.get(m.group(1)) if m else None
         cl["fold_into"] = None
         if base is not None and base is not cl and C.compatible(base["parsed"], cl["parsed"]) and C.delta(base["parsed"], cl["parsed"]) <= (0.1 if cl["neutral"] else 0.07) and not C._is_anchor(cl["parsed"]) \
-                and is_grey(cl) == is_grey(base):  # a grey is never folded into a tint, however pale both are
+                and C.grey_like(cl["parsed"]) == C.grey_like(base["parsed"]):  # the same test the clustering uses: a grey is never folded into a tint
             cl["fold_into"] = base
     decisions = []
     for idx, cl in enumerate(clusters, 1):
@@ -777,11 +767,12 @@ def analyze_typography(screens: list[Screen]) -> tuple[list[dict], dict]:
             ts["count"] += 1
             ts["tags"][e.get("t")] += 1
             ts["screens"].add(sc.name)
-            if e.get("t") in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            # a title that is smaller on a phone is the same title, sized on purpose: not another look to merge
+            if e.get("t") in ("h1", "h2", "h3", "h4", "h5", "h6") and not sc.resized:
                 hk = (size, weight, color_key(st.get("color", "")), st.get("letter-spacing", "normal"))
                 hh = headings[e["t"]].setdefault(hk, {"size": size, "weight": weight, "color": color_key(st.get("color", "")), "letter_spacing": st.get("letter-spacing", "normal"), "count": 0, "screens": set(), "samples": []})
                 hh["count"] += 1
-                hh["screens"].add(sc.name)
+                hh["screens"].add(sc.page)  # a screen, however many snapshots of it there are
                 if len(hh["samples"]) < SAMPLE_LIMIT:
                     hh["samples"].append(sample_of(sc, e))
 
@@ -1043,19 +1034,27 @@ def is_dialog(e: dict) -> bool:
 SELECTABLE_ROLES = ("tab", "option", "radio", "checkbox", "menuitemradio", "menuitemcheckbox")
 
 
-def selectable_index(scan: dict | None) -> list[frozenset]:
-    """Class sets of the elements the scan saw switching between two looks or carrying a pressed state."""
-    return [frozenset(x["classes"].split()) for x in (scan or {}).get("component_left_alone") or [] if x.get("kind") == "toggle"]
+def selectable_index(scan: dict | None) -> list[tuple[frozenset, frozenset]]:
+    """(classes, components of its file) for each element the scan saw switching between two looks or
+    carrying a pressed state."""
+    return [(frozenset(x["classes"].split()), frozenset(x.get("components") or [])) for x in (scan or {}).get("component_left_alone") or [] if x.get("kind") == "toggle"]
 
 
-def is_selectable(e: dict, index: list[frozenset]) -> bool:
-    """Something you select, not something you press: a filter chip, a tab, a segmented control."""
+def is_selectable(e: dict, index: list[tuple[frozenset, frozenset]]) -> bool:
+    """Something you select, not something you press: a filter chip, a tab, a segmented control. Known from
+    what the element says about itself (a pressed or selected state, a tab or option role). Failing that, from
+    its classes matching a chip the scan read, but only inside a component of that chip's file: a chip's
+    selected state often reuses the primary button's colours, and a plain button elsewhere with the same
+    classes is still a button."""
     if e.get("tg") or e.get("role") in SELECTABLE_ROLES:
         return True
     toks = frozenset((e.get("cls") or "").split())
+    inside = frozenset(e.get("rc") or [])
+    if len(toks) < 3 or not inside:
+        return False  # no component names (a production build): the classes alone prove nothing
     # the source writes the shared classes, and sometimes both states, in one class attribute: what is rendered
     # either contains nearly all of what the scan read, or is contained in it
-    return len(toks) >= 3 and any(len(other) >= 3 and (len(toks & other) / len(other) >= 0.9 or len(toks & other) / len(toks) >= 0.9) for other in index)
+    return any(inside & names and len(other) >= 3 and (len(toks & other) / len(other) >= 0.9 or len(toks & other) / len(toks) >= 0.9) for other, names in index)
 
 
 def collect_signatures(screens: list[Screen], kind: str, scan: dict | None = None) -> list[dict]:
@@ -1114,7 +1113,8 @@ def collect_signatures(screens: list[Screen], kind: str, scan: dict | None = Non
                 family = "dialog"
             else:
                 continue
-            key = json.dumps(sig, sort_keys=True)
+            # the family is part of the key: a button that looks exactly like a selected chip is still a button
+            key = f"{family}|" + json.dumps(sig, sort_keys=True)
             g = groups.setdefault(key, {"signature": sig, "family": family, "count": 0, "screens": set(), "samples": [], "components": Counter(), "classes": Counter(), "texts": [], "style": st, "colors": Counter(), "widths": Counter()})
             g["count"] += 1
             if kind == "dialog":
@@ -1772,7 +1772,7 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
         for m in d["members"]:
             for t in m.get("tailwind", [])[:1]:
                 fam = t.split("-")[0]
-                if fam in ("gray", "zinc", "slate", "neutral", "stone", "mauve", "mist", "olive", "taupe"):
+                if fam in C.GREY_FAMILIES:
                     tw_names[fam] += m["count"]
     if grey_merges or len(tw_names) > 1:
         final = [d for d in greys if d["action"] != "fold"]

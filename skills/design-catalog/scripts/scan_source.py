@@ -1198,7 +1198,8 @@ def find_component_candidates(root: str, files: list[str], components: list[dict
                 # a selectable chip or tab: a different job from a button. Recorded so the measured side can
                 # leave it out of the button looks too.
                 if tag and (tag.lower() in ("button", "a", "li", "div", "span", "label") or tag.endswith("Link")):
-                    left_alone.append({"kind": "toggle", "file": path, "line": line, "classes": s[:300], "inside": None,
+                    # the components this file declares: the measured side only trusts a class match inside one of them
+                    left_alone.append({"kind": "toggle", "file": path, "line": line, "classes": s[:300], "inside": None, "components": sorted(set(re.findall(r"\b(?:function|const|let)\s+([A-Z]\w*)", text))),
                                        "reason": "selectable (a pressed or selected state, or classes that switch between two looks): a chip, tab or switch, not a button"})
                 continue
             vis = visual_set(toks)
@@ -1712,13 +1713,19 @@ def to_markdown(scan_result: dict) -> str:
                     a(f"- `{t['paint']}` ×{t['uses']}" + (f"; paddings {', '.join(t['paddings'])}" if len(t["paddings"]) > 1 else "") + (f"; radii {', '.join(t['radii'])}" if len(t["radii"]) > 1 else "") + f" ({', '.join(t['locations'][:6])}{', …' if t['uses'] > 6 else ''})")
                 for x in src["left_out"]:
                     a(f"- left out ×{x['uses']}, {x['why']} ({', '.join(x['locations'][:6])}{', …' if x['uses'] > 6 else ''})")
-    alone = scan_result.get("component_left_alone") or []
+    alone = [x for x in scan_result.get("component_left_alone") or [] if x["kind"] != "toggle"]
+    toggles = [x for x in scan_result.get("component_left_alone") or [] if x["kind"] == "toggle"]
     if alone:
         a("")
         a("Left alone as intended, not rebuilt primitives:")
         a("")
         for x in alone[:20]:
             a(f"- {x['kind']} at {x['file']}:{x['line']}: {x['reason']}")
+        if len(alone) > 20:
+            a(f"- ... {len(alone) - 20} more in the JSON")
+    if toggles:
+        a("")
+        a(f"Selectable, not buttons ({len(toggles)}: a pressed or selected state, or classes that switch between two looks): " + ", ".join(f"{x['file']}:{x['line']}" for x in toggles[:12]) + (", …" if len(toggles) > 12 else "") + ".")
     a("")
     a("## Tailwind usage")
     a("")
