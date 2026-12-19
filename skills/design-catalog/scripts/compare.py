@@ -132,7 +132,7 @@ class Mapping:
                     c_from, c_to = C.parse(m.get("color") or ""), C.parse(s.get("color") or "")
                     if c_from and c_to:
                         self.colors.append((c_from, c_to, d["id"]))
-            elif area in ("button", "input", "card", "badge"):
+            elif area in ("button", "input", "card", "badge", "dialog"):
                 surv = (d.get("survivor") or {}).get("signature", {})
                 for v in d.get("variants", [])[1:]:
                     sig = v.get("signature", {})

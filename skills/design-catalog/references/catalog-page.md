@@ -19,7 +19,7 @@ A real app's catalog is several screens tall (a dozen colour tokens, five type r
 2. **Colours**: one swatch per semantic token, grouped (neutrals, primary, status), each with the token name and its current value read at runtime from the CSS variable. Reading at runtime means the page cannot go stale when a value changes.
 3. **Typography**: the roles from `DESIGN.md` (page title, section title, card title, body, caption) rendered in the real font with size and weight printed next to them; the families in use.
 4. **Spacing, radius, shadow**: the radius tokens as squares, the shadows as cards, the spacing scale as bars. Small; one row each.
-5. **Components**: one section per shared component, in the order of `DESIGN.md`'s table. Every variant, every size, and the states that can be rendered through props (disabled, loading, invalid, checked, open), each row labelled. The file path, the "Used on" links, and a one-line note when the component is being retired or extended by an open decision ("retiring: migrates to Button, decision G8"). Each section uses the real component import and realistic content ("Send invoice to Acme", not "Lorem ipsum" or "Button"). Interactive states that need a user (hover, focus) are not faked: the page says "hover and focus: try it", and the agent checks them by hand in the browser.
+5. **Components**: the library first (Button, Input and its siblings, Dialog, Card, Badge: the components in the shared UI folder), then any other shared component, in the order of `DESIGN.md`'s table. One section per component: every variant, every size, and the states that can be rendered through props (disabled, loading, invalid, checked), each row labelled with the props that produce it (`variant="quiet" size="sm" disabled`). Show the forms the screens use: a Button as a link (`asChild` or `href`), a Button as a dialog trigger. **Dialogs open inside the page**: one real trigger per size or variant ("Open the small dialog"), opening the real `Dialog` with realistic content, a title and the close button, so a person can see it and the agent can open it, screenshot it and check focus and Escape. The file path, the "Used on" links, and a one-line note when the component is being retired or extended by an open decision ("retiring: migrates to Button, decision G8"). Each section uses the real component import and realistic content ("Send invoice to Acme", not "Lorem ipsum" or "Button"). Interactive states that need a user (hover, focus) are not faked: the page says "hover and focus: try it", and the agent checks them by hand in the browser.
 6. **Patterns**: a form field stack, a card with header and content, an empty state, if `DESIGN.md` lists them.
 
 Nothing on the page is a copy of a component's styling. If a component cannot be rendered in isolation (needs a provider, a router, data), wrap the page in the same providers the app's layout uses, or pass minimal fixture data. If it still cannot be rendered, list it with a link to the screen where it appears rather than re-implementing its look.
@@ -77,7 +77,9 @@ For Tailwind v3 projects whose tokens are only in `tailwind.config`, import the 
 
 ## Rendering states
 
-Props first: `<Button disabled>`, `<Button loading>`, `<Input aria-invalid>`, `<Switch checked>`. For shadcn-style components with `data-state`, render the open state by setting the prop that controls it (`<Dialog open>`), inside a container with `position: relative` so a portal does not cover the page, or show the trigger only and note it. Do not add catalog-only props to components to force a look; if a state cannot be reached from props, it is a hover or focus state and gets checked by hand.
+Props first: `<Button disabled>`, `<Button loading>`, `<Input aria-invalid>`, `<Switch checked>`. Overlays (dialogs, sheets, popovers) portal to the body and cover the page, so render them closed with a real trigger each, and open them by hand or with the browser tool; do not force them open on load. Do not add catalog-only props to components to force a look; if a state cannot be reached from props, it is a hover or focus state and gets checked by hand.
+
+Nothing on the catalog page styles a primitive with classes: no `className="btn"`, no hand-built dialog. If the page needs a look the library cannot produce, that is a missing variant, not a catalog-only copy.
 
 ## Style of the page itself
 
@@ -85,7 +87,7 @@ Use the app's own tokens and components for the chrome of the page (headings in 
 
 ## After creating it
 
-- Open it in the browser and screenshot it; fix anything that renders wrong before reporting.
+- Open it in the browser and screenshot it, including one opened dialog; fix anything that renders wrong before reporting.
 - Add the route to `DESIGN.md` ("Catalog: /design-catalog") and to the `AGENTS.md` section.
 - Mention it in the completion report with the exact URL on the dev server.
 - Tell the user how to hide it in production if they want: a `notFound()` call behind an environment check in the page, or excluding the route in the framework's config.

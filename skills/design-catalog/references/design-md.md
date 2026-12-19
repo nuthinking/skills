@@ -14,7 +14,7 @@ Rules for the file:
 
 1. **Title and one paragraph**: what the app is and what its look is in two or three sentences a designer would recognise (tone, density, colour temperature, radius feel, type). Then the catalog URL path and the date of the last extraction.
 2. **Tokens**: one table per group that exists (colour, typography, spacing, radius, shadow, motion). Columns: token, value, use. Say where they are defined (one file path) and how to use them (the class prefix or the variable).
-3. **Components**: a table of the shared components. Columns: component, file, variants, sizes, states, notes. Below it, one line on composition conventions (slots, `asChild`, `className` passthrough) if the codebase has them.
+3. **Components**: a table of the library first (the canonical components in the shared UI folder: Button, Input, Dialog, Card, Badge, whichever exist), then other shared components. Columns: component, file, variants, sizes, states, notes. Below it, one line on composition conventions (parts like `DialogContent`, `asChild` or the link form, `className` for placement only) and one line naming the folder: "Screens use these; nothing rebuilds a primitive from classes."
 4. **Patterns**: short notes on things that are not components but must stay consistent: page layout widths, card padding, form field stacks, empty states, focus ring. Only what exists.
 5. **Rules for changes**: the standing rules every agent follows (template below). Adapt wording to the stack; keep the list short.
 6. **Decisions**: a table of consolidations made, with the date and the before/after values, so nobody reintroduces a retired value by accident. Add a row when a decision is applied; do not list rejected proposals.
@@ -27,7 +27,7 @@ Rules for the file:
 
 - Before building any UI, read this file and open `/design-catalog`. Use an existing component if one fits; extend it with a variant if it almost fits; create a new one only when nothing does, and add it to the catalog page and to this file in the same change.
 - Use tokens, never raw values: colours only through the semantic token classes (`bg-surface`, `text-muted`, `border-border`), spacing from the scale, radii and shadows from the tokens. A one-off value needs a comment saying why.
-- Buttons are `<Button>` with `variant` and `size`; cards are `<Card>`; inputs are `<Input>`/`<Textarea>`/`<Select>`. Do not write ad-hoc `className` versions of these.
+- Use the components in `components/ui`: buttons are `<Button>` with `variant` and `size` (links through `asChild`), inputs are `<Input>`/`<Textarea>`/`<Select>`, dialogs are `<Dialog>` + `<DialogContent>`, cards are `<Card>`. Never rebuild a primitive from classes (a `.btn`-style class, a pasted class string, a hand-assembled Radix dialog). `className` on them is for placement (margins, width); a new look is a new variant.
 - Interactive elements keep the shared focus ring and disabled style. Do not remove `focus-visible` styles.
 - When you change a shared component, check it in `/design-catalog` and on one screen that uses it.
 - Do not introduce a second palette family, font, icon set or radius scale. If the design needs a new colour, add it as a token first.
@@ -90,14 +90,15 @@ Spacing on Tailwind's scale; inside cards 24px, between form fields 16px, inside
 
 | Component | File | Variants | Sizes | States | Notes |
 |---|---|---|---|---|---|
-| Button | `src/components/ui/button.tsx` | primary, secondary, ghost, danger | sm, md | hover, focus, disabled, loading | cva; `asChild` for links |
+| Button | `src/components/ui/button.tsx` | primary, secondary, ghost, danger | sm, md | hover, focus, disabled, loading | cva; `asChild` for links and dialog triggers |
 | Input, Textarea, Select | `src/components/ui/input.tsx` … | – | md | focus, invalid, disabled | 36px tall, 6px radius |
+| Dialog | `src/components/ui/dialog.tsx` | – | sm (420px), md (560px) | open, closed | Radix; `DialogContent` brings overlay, window, close; `DialogTitle`, `DialogDescription` |
 | Card | `src/components/ui/card.tsx` | default, danger (red border) | – | – | 12px radius, border + shadow-card, 24px padding; `CardHeader`, `CardTitle`, `CardContent` |
 | Badge | `src/components/ui/badge.tsx` | neutral, danger, warning, success, info | – | – | Pill, 12px/500, 2px 8px |
 | Switch | `src/components/ui/switch.tsx` | – | – | on, off, disabled, focus | 44×24, full radius |
 | Nav | `src/components/Nav.tsx` | – | – | active | Uses `primary` for the active link |
 
-Composition: components accept `className` and merge it with `cn()`. Layout pages wrap content in `<main className="mx-auto max-w-5xl px-6 py-8">`.
+The library is `src/components/ui/`: screens use these; nothing rebuilds a primitive from classes. Composition: components accept `className` for placement and merge it with `cn()`. Layout pages wrap content in `<main className="mx-auto max-w-5xl px-6 py-8">`.
 
 ## Patterns
 
@@ -117,6 +118,7 @@ Composition: components accept `className` and merge it with `cn()`. Layout page
 | 2026-10-30 | One grey scale | zinc, gray, slate, neutral mixed | tokens above, zinc values |
 | 2026-10-30 | One primary button | `Button` default, `PrimaryButton`, inline indigo buttons | `Button variant="primary"` |
 | 2026-10-30 | One card | `Card`, `ProjectCard`, inline bordered divs | `Card` with `CardHeader`/`CardContent` |
+| 2026-10-30 | Dialog component | same Radix dialog built by hand in 3 files | `Dialog` + `DialogContent`, sizes sm/md |
 | 2026-10-30 | Badge shape | three pill styles | one pill, colour variants |
 | 2026-10-30 | Radii | 6, 8, 10, 12, 16px | 6px controls, 12px cards |
 | 2026-10-30 | Type sizes | 11, 13, 15, 28px off scale | 12, 14, 30px |

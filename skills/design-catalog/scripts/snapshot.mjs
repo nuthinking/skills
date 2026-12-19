@@ -12,6 +12,9 @@
 //   --storage-state <file>  Playwright storage state (cookies/localStorage) for a logged-in session
 //   --cookie name=value     repeatable; set on the base URL's domain
 //   --screenshot            also save a full-page PNG next to each snapshot
+//   --open <path>::<sel>    repeatable; after snapshotting <path>, click <sel> (a CSS selector for a dialog,
+//                           sheet or popover trigger), wait, and snapshot only the opened dialog
+//                           ([role=dialog], [role=alertdialog], dialog[open]) as <name>__open-<n>; then Escape
 //   --wait <ms>             extra settle time after load (default 600)
 //   --headed                show the browser
 //
@@ -27,7 +30,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const flags = {};
-const lists = { "--paths": [], "--viewport": [], "--scheme": [], "--cookie": [] };
+const lists = { "--paths": [], "--viewport": [], "--scheme": [], "--cookie": [], "--open": [] };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a in lists) { while (args[i + 1] && !args[i + 1].startsWith("--")) lists[a].push(args[++i]); continue; }
@@ -44,6 +47,56 @@ const out = path.resolve(flags["--out"] || ".design-catalog/snapshots");
 const wait = Number(flags["--wait"] || 600);
 fs.mkdirSync(out, { recursive: true });
 const collector = fs.readFileSync(path.join(here, "collect-styles.js"), "utf8");
+const opens = [];
+for (const o of lists["--open"]) {
+  const i = o.indexOf("::");
+  if (i < 0) { console.error(`--open "${o}" ignored: expected <path>::<selector>, e.g. "/settings::button.delete"`); continue; }
+  const entry = { path: o.slice(0, i), selector: o.slice(i + 2) };
+  if (!paths.includes(entry.path)) { console.error(`--open "${o}" ignored: ${entry.path} is not one of the --paths`); continue; }
+  opens.push(entry);
+}
+const DIALOG = "[role=dialog], [role=alertdialog], dialog[open]";
+// only a dialog the click opened: visible ones already on the page are marked first and left out
+const markVisible = (d) => document.querySelectorAll(d).forEach((el) => { if (el.getClientRects().length && getComputedStyle(el).visibility !== "hidden") el.setAttribute("data-dc-before", ""); });
+const markOpened = (d) => {
+  const el = Array.from(document.querySelectorAll(d)).find((e) => !e.hasAttribute("data-dc-before") && e.getClientRects().length && getComputedStyle(e).visibility !== "hidden");
+  if (el) el.setAttribute("data-dc-open", "");
+  return !!el;
+};
+
+// open each trigger listed for this path and snapshot only the dialog it opens
+const snapshotOpened = async (page, p, name, results, sleep) => {
+  let n = 0;
+  for (const o of opens.filter((x) => x.path === p)) {
+    const label = `${name}__open-${++n}`;
+    try {
+      await page.evaluate(markVisible, DIALOG);
+      await page.click(o.selector);
+      let opened = false;
+      for (let t = 0; t < 50 && !opened; t++) { opened = await page.evaluate(markOpened, DIALOG); if (!opened) await sleep(100); }
+      if (!opened) throw new Error("no new dialog appeared within 5s");
+      await sleep(wait);
+      await page.evaluate(() => { window.__dc = { endpoint: null, filter: "[data-dc-open]" }; });
+      const snap = JSON.parse(await page.evaluate(collector));
+      if (snap.error) throw new Error(snap.error);
+      snap.label = label;
+      fs.writeFileSync(path.join(out, label + ".json"), JSON.stringify(snap));
+      if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, label + ".png") });
+      results.push({ name: label, elements: snap.elements.length, ok: true });
+      console.log(`${label}: ${snap.elements.length} elements (opened ${o.selector})`);
+    } catch (e) {
+      results.push({ name: label, ok: false, error: e.message });
+      console.error(`${label}: FAILED to open ${o.selector}: ${e.message.split("\n")[0]}`);
+    } finally {
+      // close whatever opened, even after a failure, so the next trigger starts from the plain page
+      try {
+        await page.keyboard.press("Escape");
+        await sleep(300);
+        await page.evaluate(() => document.querySelectorAll("[data-dc-before], [data-dc-open]").forEach((el) => { el.removeAttribute("data-dc-before"); el.removeAttribute("data-dc-open"); }));
+      } catch (e) { /* page gone: nothing to clean */ }
+    }
+  }
+};
 
 const tryRequire = (name) => {
   for (const from of [path.join(process.cwd(), "package.json"), import.meta.url]) {
@@ -103,6 +156,7 @@ const run = async () => {
             if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true });
             results.push({ name, elements: snap.elements.length, ok: true });
             console.log(`${name}: ${snap.elements.length} elements`);
+            await snapshotOpened(page, p, name, results, (ms) => page.waitForTimeout(ms));
           } catch (e) {
             results.push({ name, ok: false, error: e.message });
             console.error(`${name}: FAILED ${e.message.split("\n")[0]}`);
@@ -137,6 +191,7 @@ const run = async () => {
             if (flags["--screenshot"]) await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true });
             results.push({ name, elements: snap.elements.length, ok: true });
             console.log(`${name}: ${snap.elements.length} elements`);
+            await snapshotOpened(page, p, name, results, (ms) => new Promise((r) => setTimeout(r, ms)));
           } catch (e) {
             results.push({ name, ok: false, error: e.message });
             console.error(`${name}: FAILED ${e.message.split("\n")[0]}`);

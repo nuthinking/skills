@@ -237,6 +237,215 @@ class ScanTests(unittest.TestCase):
         self.assertIsNone(c("items-center"))
 
 
+def library_project(root: str):
+    """Buttons and fields only as @apply classes, a hand-copied red button, the same Radix dialog built by hand
+    in three files, a slider in one file, an invisible colour input and a text helper class."""
+    write(os.path.join(root, "package.json"), json.dumps({
+        "name": "library-app", "dependencies": {"next": "16.0.0", "react": "19.0.0", "radix-ui": "1.0.0"},
+        "devDependencies": {"tailwindcss": "^4.1.0", "typescript": "5.0.0"},
+    }))
+    write(os.path.join(root, "src/app/globals.css"), '@import "tailwindcss";\n@layer components {\n  .field {\n    @apply w-full rounded-control border border-line bg-bg px-4 py-3 text-text placeholder:text-faint;\n  }\n  .btn {\n    @apply inline-flex items-center justify-center rounded-full bg-text px-6 py-3 font-medium text-bg transition-opacity hover:opacity-85 disabled:opacity-35;\n  }\n  .btn-quiet {\n    @apply inline-flex items-center justify-center rounded-full bg-panel px-6 py-3 font-medium text-text hover:bg-line;\n  }\n  .caption {\n    @apply text-sm text-dim;\n  }\n}\n')
+    write(os.path.join(root, "src/app/page.tsx"), 'import Link from "next/link";\nexport default function Home() {\n  return <main><Link href="/create" className="btn mt-6">Make</Link><p className="caption">x</p></main>;\n}\n')
+    write(os.path.join(root, "src/components/SignIn.tsx"), 'export function SignIn() {\n  return <form><input className="field" type="email" /><button type="submit" className="btn mt-5">Go</button></form>;\n}\n')
+    dialog = ('import { Dialog } from "radix-ui";\nexport function NAME() {\n  return (\n    <Dialog.Root onOpenChange={(open) => { if (!open) reset(); }}>\n      <Dialog.Portal>\n'
+              '        <Dialog.Overlay className="jr-overlay fixed inset-0 z-40 bg-black/50 backdrop-blur-sm" />\n'
+              '        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 max-w-[WIDTHpx] rounded-panel bg-bg p-8 shadow-dialog">\n'
+              '          <Dialog.Title className="text-3xl font-semibold">Title</Dialog.Title>\n          EXTRA\n'
+              '          <Dialog.Close aria-label="Close" className="absolute right-5 top-5 grid size-10 place-items-center rounded-full bg-panel">x</Dialog.Close>\n'
+              '        </Dialog.Content>\n      </Dialog.Portal>\n    </Dialog.Root>\n  );\n}\n')
+
+    def fill(name, w, extra):
+        return dialog.replace("NAME", name).replace("WIDTH", str(w)).replace("EXTRA", extra)
+
+    write(os.path.join(root, "src/components/MatchBox.tsx"), fill("MatchBox", 1040, '<input className="field" /><button type="submit" className="btn">Match</button>'))
+    write(os.path.join(root, "src/components/ShareSignUp.tsx"), fill("ShareSignUp", 560, '<p>Sign up</p>'))
+    write(os.path.join(root, "src/components/ShapeSettings.tsx"), fill("ShapeSettings", 460, (
+        '<Dialog.Close className="btn-quiet">Keep it</Dialog.Close>\n'
+        '          <button type="button" className="inline-flex items-center justify-center rounded-full bg-bad px-6 py-3 font-medium text-bg transition-opacity hover:opacity-85 disabled:opacity-50">Delete</button>')))
+    write(os.path.join(root, "src/components/Editor.tsx"), 'import { Slider } from "radix-ui";\nexport function Editor() {\n  return <div><input className="field" /><input type="color" className="peer absolute inset-0 size-full cursor-pointer opacity-0" /><Slider.Root className="relative flex h-5"><Slider.Track className="h-1 bg-line"><Slider.Range className="h-full bg-text" /></Slider.Track><Slider.Thumb className="size-5 rounded-full bg-bg" /></Slider.Root><button type="button" className="btn-quiet">Back</button></div>;\n}\n')
+    write(os.path.join(root, "src/components/ColourDots.tsx"), 'export function ColourDots() {\n  return <label><input type="color" className="peer absolute inset-0 size-full cursor-pointer opacity-0" /></label>;\n}\n')
+    write(os.path.join(root, "src/components/design-catalog/DesignCatalog.tsx"), 'export function DesignCatalog() { return <div><button className="btn">a</button><button className="btn">b</button></div>; }\n')
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_candidates_from_css_classes_and_headless(self):
+        library_project(self.tmp)
+        r = scan_source.scan(self.tmp)
+        cands = {c["name"]: c for c in r["component_candidates"]}
+        self.assertEqual(set(cands), {"Button", "Input", "Dialog"})  # no Slider (one file), no .caption, no invisible inputs
+        b = cands["Button"]
+        self.assertEqual(b["action"], "create")
+        css = {s["class"]: s for s in b["sources"] if s["type"] == "css-class"}
+        self.assertEqual((css["btn"]["uses"], len(css["btn"]["files"])), (3, 3))  # the catalog page does not count
+        self.assertEqual(css["btn-quiet"]["uses"], 2)  # <Dialog.Close className="btn-quiet"> is a use
+        self.assertEqual(sorted(b["variants"]), ["default", "quiet"])
+        self.assertEqual(len(b["copies"]), 1)
+        self.assertEqual((b["copies"][0]["of"], b["copies"][0]["file"], b["copies"][0]["colors"]), ("btn", "src/components/ShapeSettings.tsx", ["bg-bad"]))
+        self.assertIn("class .btn", b["evidence"].replace("classes .btn", "class .btn"))
+        self.assertIn("1 hand-copied variant (bg-bad)", b["evidence"])
+        self.assertEqual(cands["Input"]["sources"][0]["uses"], 3)
+        d = cands["Dialog"]
+        hs = d["sources"][0]
+        self.assertEqual((hs["type"], hs["primitive"], len(hs["files"]), hs["same_structure"]), ("headless", "Dialog", 3, True))
+        self.assertEqual(hs["part_variants"]["Overlay"], 1)
+        self.assertEqual(hs["part_variants"]["Content"], 3)
+        self.assertEqual(hs["part_variants"]["Close"], 1)  # the btn-quiet Close is a button use, not a close variant
+        self.assertIn("same Dialog structure (Overlay + Content + Title + Close) in 3 files", d["evidence"])
+        md = scan_source.to_markdown(r)
+        self.assertIn("## Component candidates", md)
+
+    def test_existing_component_bypassed(self):
+        fake_project(self.tmp)
+        write(os.path.join(self.tmp, "src/components/PrimaryButton.tsx"), 'export function PrimaryButton() { return <button className="bg-[#4f46e5] text-white rounded-xl px-5 py-2.5 text-sm font-semibold" />; }\n')
+        write(os.path.join(self.tmp, "src/app/login/page.tsx"), 'import { PrimaryButton } from "@/components/PrimaryButton";\nexport default function Login() { return <div><PrimaryButton /><button className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium">New</button></div>; }\n')
+        r = scan_source.scan(self.tmp)
+        lib = {x["kind"]: x for x in r["component_library"]}
+        self.assertEqual(lib["button"]["file"], "src/components/ui/button.tsx")
+        b = next(c for c in r["component_candidates"] if c["name"] == "Button")
+        self.assertEqual(b["action"], "adopt")
+        self.assertEqual(b["existing"]["file"], "src/components/ui/button.tsx")
+        types = {s["type"] for s in b["sources"]}
+        self.assertEqual(types, {"inline", "component"})  # page.tsx + login inline buttons, PrimaryButton
+        self.assertIn("PrimaryButton", b["evidence"])
+
+    def test_library_group_and_dialog_family(self):
+        library_project(self.tmp)
+        out = os.path.join(self.tmp, ".design-catalog")
+        snaps = os.path.join(out, "snapshots")
+        fake_snapshots(snaps)
+        # an opened dialog, snapshotted on its own: a measured family, not a card
+        styles = [{"background-color": "rgb(255, 255, 255)", "color": "rgb(24, 24, 27)", "font-size": "16px", "font-weight": "400", "border-radius": "24px", "box-shadow": "rgba(0, 0, 0, 0.2) 0px 20px 40px 0px", "padding-top": "32px", "padding-right": "32px", "padding-bottom": "32px", "padding-left": "32px", "display": "block"},
+                  dict(BASE_TEXT, **{"font-size": "30px", "font-weight": "600"}), dict(BASE_TEXT)]
+        els = [el(0, -1, "div", "div#radix-1", [400, 200, 460, 240], "", 0, role="dialog"), el(1, 0, "h2", "div#radix-1 > h2", [432, 232, 396, 36], "Delete your shape?", 1), el(2, 0, "p", "div#radix-1 > p", [432, 280, 396, 20], "This removes it", 2)]
+        with open(os.path.join(snaps, "settings-delete-open__1280.json"), "w") as fh:
+            json.dump(snapshot("settings-delete-open__1280", "/settings", els, styles), fh)
+        scan_source.main([self.tmp, "--quiet"])
+        result = analyze.analyze(snaps, os.path.join(out, "scan.json"), out, 0.03, "Test", [], html=True)
+        dialogs = [d for d in result["decisions"] if d["area"] == "dialog"]
+        self.assertEqual(len(dialogs), 1)
+        self.assertEqual(dialogs[0]["survivor"]["widths"], {"460px": 1})
+        self.assertFalse(any(d["area"] == "card" and any("radix" in s["sel"] for v in d["variants"] for s in v["samples"]) for d in result["decisions"]))
+        groups = result["groups"]
+        self.assertEqual(groups[-1]["key"], "library")  # after the token and look groups
+        lib = {d["name"]: d for d in result["decisions"] if d["area"] == "component"}
+        self.assertTrue({"Button", "Input", "Dialog"} <= set(lib))
+        self.assertEqual(groups[-1]["decisions"], [d["id"] for d in result["decisions"] if d["area"] == "component"])
+        self.assertTrue(all(d["approved"] is None and d["id"].startswith("U") for d in lib.values()))
+        self.assertEqual(lib["Button"]["target"], "src/components/ui/Button.tsx")  # the app names component files in PascalCase
+        self.assertEqual(lib["Button"]["retire"], ["btn", "btn-quiet"])
+        self.assertIn("M1", lib["Dialog"]["measured"])
+        self.assertIn("U1 Button (classes .btn (2 in 2 files) and .btn-quiet (2 in 2 files), 1 hand-copied variant)", groups[-1]["proposal"].replace("(3 in 3 files)", "(2 in 2 files)"))
+        self.assertEqual(result["meta"]["library"]["as_child"], "Slot from radix-ui")
+        self.assertIsNone(result["meta"]["library"]["variants"])  # no cva in this app: a plain object map
+        with open(os.path.join(out, "summary.md"), encoding="utf-8") as fh:
+            summary = fh.read()
+        self.assertIn("Shared components", summary)
+        self.assertIn("- U1: Button:", summary)
+        with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
+            self.assertIn("src/components/ui/Dialog.tsx", fh.read())
+        # component decisions add no look changes to the compare mapping
+        for g in groups:
+            g["approved"] = True
+        mapping = compare.Mapping(json.loads(json.dumps(result, default=lambda o: sorted(o) if isinstance(o, set) else str(o))), False)
+        self.assertTrue(any(i.startswith("U") for i in mapping.approved_ids))
+
+    def small_project(self, deps: dict, files: dict[str, str]) -> dict:
+        write(os.path.join(self.tmp, "package.json"), json.dumps({"name": "small", "dependencies": deps, "devDependencies": {"tailwindcss": "^4.1.0"}}))
+        for path, text in files.items():
+            write(os.path.join(self.tmp, path), text)
+        return scan_source.scan(self.tmp)
+
+    REACT = {"react": "19.0.0", "next": "16.0.0"}
+    BTN_CSS = '@import "tailwindcss";\n@layer components {\n  .btn { @apply inline-flex items-center rounded-full bg-text px-6 py-3 font-medium text-bg; }\n}\n'
+
+    def test_wrapper_component_is_not_a_bypass(self):
+        # Button.tsx is built on .btn and every screen uses <Button>: nothing to ask
+        files = {"src/app/globals.css": self.BTN_CSS,
+                 "src/components/ui/Button.tsx": 'export function Button(p: any) { return <button className="btn" {...p} />; }\n',
+                 "src/app/page.tsx": 'import { Button } from "@/components/ui/Button";\nexport default function A() { return <main><Button>Go</Button><Button>Stop</Button></main>; }\n',
+                 "src/app/b/page.tsx": 'import { Button } from "@/components/ui/Button";\nexport default function B() { return <Button>Save</Button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])
+        # two screens using the class directly do bypass it; the class stays, because the component is built on it
+        write(os.path.join(self.tmp, "src/app/c/page.tsx"), 'export default function C() { return <button className="btn">x</button>; }\n')
+        write(os.path.join(self.tmp, "src/app/d/page.tsx"), 'export default function D() { return <a className="btn mt-2">y</a>; }\n')
+        r = scan_source.scan(self.tmp)
+        b = r["component_candidates"][0]
+        self.assertEqual((b["name"], b["action"], b["existing"]["file"], b["uses"]), ("Button", "adopt", "src/components/ui/Button.tsx", 2))
+        self.assertIn("is built on it", b["evidence"])
+        dec, _ = analyze.library_decisions(r, [])
+        self.assertEqual(dec[0]["retire"], [])
+
+    def test_part_classes_are_not_variants(self):
+        css = ('@import "tailwindcss";\n@layer components {\n  .card { @apply rounded-card border border-line bg-bg p-6 shadow-sm; }\n'
+               '  .card-header { @apply mb-4 flex items-center; }\n  .card-title { @apply text-lg font-semibold; }\n'
+               '  .card-elevated { @apply rounded-card bg-bg p-6 shadow-lg; }\n  .modal-backdrop { @apply fixed inset-0 bg-black/50; }\n}\n')
+        page = lambda n: f'export default function P{n}() {{ return <div className="card"><div className="card-header"><h2 className="card-title">t</h2></div></div>; }}\n'  # noqa: E731
+        files = {"src/app/globals.css": css, "src/app/page.tsx": page(1), "src/app/x/page.tsx": page(2),
+                 "src/app/y/page.tsx": 'export default function Y() { return <div><div className="card-elevated" /><div className="modal-backdrop" /></div>; }\n',
+                 "src/app/z/page.tsx": 'export default function Z() { return <div><div className="card-elevated" /><div className="modal-backdrop" /></div>; }\n'}
+        r = self.small_project(self.REACT, files)
+        names = {c["name"]: c for c in r["component_candidates"]}
+        self.assertNotIn("Dialog", names)  # only a sub-part class (.modal-backdrop): not a primitive to ask about
+        card = names["Card"]
+        self.assertEqual(sorted(card["variants"]), ["default", "elevated"])
+        self.assertEqual(sorted(card["parts"]), ["header", "title"])
+        self.assertEqual(card["uses"], 4)  # .card and .card-elevated; the parts do not count
+        self.assertIn("parts .card-header, .card-title", card["evidence"])
+
+    def test_nested_css_rule(self):
+        css = '@import "tailwindcss";\n@layer components {\n  .field {\n    @apply w-full rounded-control border border-line px-4 py-3;\n    &:focus { outline: none; }\n    &::placeholder { color: gray; }\n  }\n}\n'
+        files = {"src/app/globals.css": css, "src/app/page.tsx": 'export default function A() { return <input className="field" />; }\n',
+                 "src/app/b/page.tsx": 'export default function B() { return <input className="field" />; }\n'}
+        r = self.small_project(self.REACT, files)
+        f = next(c for c in r["component_candidates"] if c["name"] == "Input")
+        self.assertEqual(f["sources"][0]["utilities"], ["w-full", "rounded-control", "border", "border-line", "px-4", "py-3"])
+
+    def test_plain_html_site_is_not_asked(self):
+        files = {"styles.css": self.BTN_CSS, "index.html": '<a class="btn" href="/">Home</a>\n', "about.html": '<button class="btn">Send</button>\n'}
+        r = self.small_project({}, files)
+        self.assertIsNone(r["project"]["component_framework"])
+        self.assertEqual(r["component_candidates"], [])
+        dec, meta = analyze.library_decisions(r, [])
+        self.assertEqual(dec, [])
+        groups = analyze.build_groups([], {"colors": {"hue_groups": []}, "library": meta}, {})
+        self.assertIn("plain HTML/CSS", groups[-1]["proposal"])
+
+    def test_library_folder_is_not_rebuilding(self):
+        card = '"rounded-lg border border-line bg-bg p-4 shadow-sm"'
+        files = {"src/components/ui/alert.tsx": f'export function Alert() {{ return <div className={card} />; }}\n',
+                 "src/components/ui/popover.tsx": f'export function PopoverBox() {{ return <div className={card} />; }}\n',
+                 "src/app/page.tsx": f'export default function A() {{ return <div className={card} />; }}\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # one screen file; the ui/ files implement, they do not rebuild
+
+    def test_single_use_class_and_toggles(self):
+        files = {"src/app/globals.css": self.BTN_CSS, "src/app/page.tsx": 'export default function A() { return <button className="btn">x</button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # one use is not a pattern
+        chip = 'className={`rounded-full border-2 px-4 py-2 font-medium ${on ? "border-text bg-text" : "border-transparent bg-panel"}`}'
+        files = {"src/app/a/page.tsx": f'export default function A() {{ return <button type="button" {chip}>a</button>; }}\n',
+                 "src/app/b/page.tsx": 'export default function B() { return <button aria-pressed={on} className="rounded-full bg-panel px-4 py-2 font-medium">b</button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # selectable chips are not buttons
+
+    def test_library_group_without_candidates(self):
+        fake_project(self.tmp)
+        out = os.path.join(self.tmp, ".design-catalog")
+        snaps = os.path.join(out, "snapshots")
+        fake_snapshots(snaps)
+        result = analyze.analyze(snaps, None, out, 0.03, "Test", [], html=False)
+        g = result["groups"][-1]
+        self.assertEqual(g["key"], "library")  # always asked, even without a scan
+        self.assertTrue(all(result_d["sources"][0]["type"] == "measured" for result_d in result["decisions"] if result_d["area"] == "component"))
+
+
 class AnalyzeCompareTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

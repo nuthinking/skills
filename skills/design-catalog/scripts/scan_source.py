@@ -21,12 +21,19 @@ What it finds
 - inline_styles: style={{ }} and style="" occurrences with their values
 - drift_signals: grey palette families mixed, arbitrary values, off-grid spacing, duplicate
   component kinds, raw palette use next to defined tokens, dark mode presence
+- component_candidates: primitives (button, input, dialog, card, badge, ...) that screens rebuild
+  instead of using a component: CSS component classes (@layer components / @apply) with their uses
+  and hand-copied look-alikes, the same class string repeated across files, and headless primitives
+  (Radix, Headless UI, Base UI, Ark) assembled by hand in several files. Found from source alone, so
+  states that are never on screen when measuring (a closed dialog) are still found.
+- component_library: the shared primitive components that already exist (Button, Input, Dialog...)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -191,7 +198,7 @@ def detect_project(root: str, files: list[str]) -> dict:
         if any(f.endswith(".css") for f in files):
             styling.append("css")
 
-    ui_libs = [n for n in deps if re.match(r"^(@radix-ui/|@base-ui|react-aria|@react-aria|react-aria-components|@headlessui/|@mantine/|@mui/|@chakra-ui/|antd$|@ant-design/|@nextui-org/|@heroui/|@shadcn|@ark-ui/|@kobalte/|bits-ui|vaul|cmdk|sonner|react-hot-toast|@tremor/|flowbite|daisyui|@park-ui|primereact|@fluentui/|@blueprintjs/)", n)]
+    ui_libs = [n for n in deps if re.match(r"^(@radix-ui/|radix-ui$|@base-ui|react-aria|@react-aria|react-aria-components|@headlessui/|@mantine/|@mui/|@chakra-ui/|antd$|@ant-design/|@nextui-org/|@heroui/|@shadcn|@ark-ui/|@kobalte/|bits-ui|vaul|cmdk|sonner|react-hot-toast|@tremor/|flowbite|daisyui|@park-ui|primereact|@fluentui/|@blueprintjs/)", n)]
     icon_libs = [n for n in deps if re.match(r"^(lucide-react|lucide|@heroicons/|@tabler/icons|react-icons|@phosphor-icons/|@radix-ui/react-icons|@iconify/|@fortawesome/|iconoir-react|@remixicon/)", n)]
     helpers = [n for n in deps if n in ("class-variance-authority", "clsx", "classnames", "tailwind-merge", "tailwind-variants", "cva")]
     motion = [n for n in deps if n in ("framer-motion", "motion", "@react-spring/web", "gsap", "auto-animate", "@formkit/auto-animate")]
@@ -221,6 +228,8 @@ def detect_project(root: str, files: list[str]) -> dict:
         "framework": framework,
         "framework_version": ver({"next": "next", "vite+react-router": "vite", "vite": "vite", "remix": "@remix-run/react", "react-router": "react-router", "astro": "astro", "gatsby": "gatsby", "sveltekit": "@sveltejs/kit", "nuxt": "nuxt", "vue": "vue", "svelte": "svelte", "expo": "expo", "react-native": "react-native", "tanstack-start": "@tanstack/react-start", "create-react-app": "react-scripts", "react": "react"}.get(framework or "", "")),
         "react": ver("react"),
+        # what components can be written in; None for a plain HTML/CSS site, where CSS classes are the components
+        "component_framework": next((label for name, label in (("react", "react"), ("preact", "preact"), ("vue", "vue"), ("nuxt", "vue"), ("svelte", "svelte"), ("@sveltejs/kit", "svelte"), ("solid-js", "solid"), ("@angular/core", "angular"), ("lit", "lit"), ("astro", "astro")) if name in deps), None),
         "typescript": "typescript" in deps or os.path.exists(os.path.join(root, "tsconfig.json")),
         "styling": styling,
         "tailwind_version": tailwind_version,
@@ -624,6 +633,464 @@ def find_components(root: str, files: list[str]) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------- component candidates
+
+# the canonical component a primitive kind becomes, and the names an existing one may have
+PRIMITIVE_NAMES = {"button": "Button", "input": "Input", "textarea": "Textarea", "select": "Select", "card": "Card", "badge": "Badge", "dialog": "Dialog"}
+EXISTING_NAMES = {"button": {"Button"}, "input": {"Input", "Field", "TextField", "TextInput"}, "textarea": {"Textarea", "TextArea"}, "select": {"Select"}, "card": {"Card"}, "badge": {"Badge", "Chip", "Pill", "Tag"}, "dialog": {"Dialog", "Modal"}}
+CLASS_KIND = [
+    ("button", re.compile(r"^(btn|button|cta)(?:-|$)")),
+    ("textarea", re.compile(r"^textarea(?:-|$)")),
+    ("select", re.compile(r"^select(?:-|$)")),
+    ("input", re.compile(r"^(field|input|text-?field|form-(?:control|input))(?:-|$)")),
+    ("dialog", re.compile(r"^(dialog|modal)(?:-|$)")),
+    ("card", re.compile(r"^(card|panel|tile)(?:-|$)")),
+    ("badge", re.compile(r"^(badge|chip|pill|tag)(?:-|$)")),
+]
+SIZE_WORDS = {"xs", "sm", "md", "lg", "xl", "small", "large", "icon", "tiny", "big"}
+# where an element sits, not what it looks like: ignored when comparing two class strings
+PLACEMENT_RE = re.compile(r"^-?(?:m[trblxyse]?|space-[xy]|self|justify-self|place-self|order|col-span|row-span|col-start|row-start|col-end|row-end|shrink|grow|flex-1|flex-auto|flex-none|flex-initial|basis|w|min-w|max-w|invisible|hidden|block|inline-block)(?:-|$)")
+HEADLESS_SKIP = {"Slot", "Slottable", "VisuallyHidden", "Portal", "AccessibleIcon", "Direction", "DirectionProvider", "Primitive", "Form", "Label", "Separator", "AspectRatio", "Transition", "TransitionChild", "Fragment", "Field", "Fieldset", "Legend", "Description", "Button", "Input", "Textarea", "CloseButton", "DataInteractive"}
+HUI_PRIMITIVES = {"Dialog", "Popover", "Listbox", "Menu", "Combobox", "Disclosure", "TabGroup", "Switch", "RadioGroup"}
+CLASS_ATTR_RE = re.compile(r"\b(?:className|class)\s*=\s*(\"[^\"]*\"|'[^']*'|\{)")
+
+
+def tag_before(text: str, pos: int) -> str | None:
+    """The JSX/HTML tag whose attributes contain pos."""
+    found = None
+    for m in re.finditer(r"<([A-Za-z][\w.]*)", text[max(0, pos - 3000):pos]):
+        found = m.group(1)
+    return found
+
+
+def class_strings(text: str) -> list[tuple[str, int, str | None, int]]:
+    """Every class attribute: (joined class string, line, tag, offset). Expressions (cn(), clsx(), template
+    literals, conditionals) contribute all their string literals."""
+    out = []
+    for m in CLASS_ATTR_RE.finditer(text):
+        g = m.group(1)
+        if g != "{":
+            s = g[1:-1]
+        else:
+            depth, i = 1, m.end()
+            while i < len(text) and depth and i - m.end() < 2000:
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                i += 1
+            s = " ".join(x for x, _ in extract_strings(text[m.end():i - 1]))
+        s = re.sub(r"\s+", " ", s).strip()
+        if s:
+            out.append((s, line_of(text, m.start()), tag_before(text, m.start()), m.start()))
+    return out
+
+
+def visual_set(tokens) -> frozenset:
+    """Class tokens that decide the look, without placement (margins, flex-item, width) utilities."""
+    out = set()
+    for t in tokens:
+        base = split_variants(t)[1].lstrip("!")
+        if PLACEMENT_RE.match(base):
+            continue
+        out.add(t)
+    return frozenset(out)
+
+
+def class_kind(name: str) -> str | None:
+    return next((k for k, rx in CLASS_KIND if rx.match(name)), None)
+
+
+VARIANT_WORDS = {"default", "primary", "secondary", "tertiary", "ghost", "outline", "outlined", "link", "text", "danger", "destructive", "warning", "success", "info", "neutral", "quiet", "subtle", "soft", "solid", "muted", "light", "dark", "accent", "brand", "plain", "inverse", "contrast", "minimal", "bordered", "flat", "elevated", "filled", "tonal", "pill", "round", "rounded", "square", "block", "wide", "full"}
+PART_WORDS = {"header", "head", "title", "subtitle", "body", "footer", "content", "group", "label", "icon", "backdrop", "overlay", "item", "list", "wrapper", "wrap", "inner", "container", "description", "desc", "actions", "action", "close", "hint", "help", "media", "image", "img", "caption", "row", "col", "section", "divider", "addon", "prefix", "suffix", "dialog", "panel", "window"}
+
+
+def variant_of(name: str, base_visual: frozenset | None = None, visual: frozenset | None = None) -> tuple[str, str | None]:
+    """What a class is to its primitive. `.btn` -> ("variant", "default"); `.btn-quiet` -> ("variant", "quiet");
+    `.btn-sm` -> ("size", "sm"); `.card-header` -> ("part", "header"). An unknown suffix is a variant when it
+    restyles most of what the base class styles, otherwise a part (`.field-note`)."""
+    rest = [p for p in name.split("-")[1:] if p] if class_kind(name) else []
+    if not rest:
+        return "variant", "default"
+    word = "-".join(rest)
+    if len(rest) == 1 and rest[0] in SIZE_WORDS:
+        return "size", rest[0]
+    if rest[-1] in PART_WORDS:
+        return "part", word
+    if all(r in VARIANT_WORDS for r in rest):
+        return "variant", word
+    if base_visual and visual is not None:
+        bases = lambda vs: {re.sub(r"-[^-]+$", "", split_variants(t)[1]) for t in vs}  # noqa: E731  same property, any value
+        b, v = bases(base_visual), bases(visual)
+        if b and len(b & v) / len(b) >= 0.5:
+            return "variant", word
+    return "part", word
+
+
+def kind_from_markup(tag: str | None, toks: frozenset) -> str | None:
+    """Guess which primitive a class string styles, from its tag and utilities. None for layout."""
+    if not tag:
+        return None
+    low = tag.lower()
+    bases = {split_variants(t)[1] for t in toks}
+    has = lambda *prefixes: any(b == p or b.startswith(p + "-") for b in bases for p in prefixes)  # noqa: E731
+    padded = has("px", "py", "p", "size", "h")
+    boxed = has("rounded") and (has("bg") or has("border"))
+    if low in ("input", "textarea", "select"):
+        # a styled control, not an invisible one laid over something else (a colour or file picker)
+        if bases & {"opacity-0", "sr-only", "hidden", "invisible"} or not (has("border", "bg", "rounded") or has("px", "py", "p")):
+            return None
+        return low
+    if low == "button" and padded and (has("rounded") or has("bg") or has("border")):
+        return "button"
+    if (low == "a" or tag.endswith("Link")) and padded and boxed:
+        return "button"
+    if low == "span" and has("rounded") and has("bg") and has("px") and (has("text-xs") or "text-xs" in bases or "text-sm" in bases):
+        return "badge"
+    if low in ("div", "section", "article", "li", "aside") and boxed and has("p", "px", "py") and (has("border") or has("shadow")):
+        return "card"
+    return None
+
+
+def css_rules(text: str) -> list[dict]:
+    """Every rule block, nested ones included: {selector, body (its own declarations, nested blocks removed),
+    start, ancestors (selectors of the enclosing blocks)}."""
+    rules, stack, boundary = [], [], 0
+    for i, ch in enumerate(text):
+        if ch == "{":
+            sel = text[boundary:i].strip()
+            stack.append({"selector": sel, "start": i + 1, "sel_pos": boundary + (len(text[boundary:i]) - len(text[boundary:i].lstrip())), "own": [], "own_from": i + 1})
+            boundary = i + 1
+        elif ch == "}":
+            if not stack:
+                boundary = i + 1
+                continue
+            r = stack.pop()
+            r["own"].append(text[r["own_from"]:i])
+            if stack:  # the parent's own declarations resume after this block
+                stack[-1]["own"].append(text[stack[-1]["own_from"]:r["sel_pos"]])
+                stack[-1]["own_from"] = i + 1
+            rules.append({"selector": r["selector"], "body": " ".join(r["own"]), "start": r["sel_pos"], "ancestors": [x["selector"] for x in stack]})
+            boundary = i + 1
+        elif ch == ";":
+            boundary = i + 1
+    return rules
+
+
+def css_component_classes(text: str, path: str) -> list[dict]:
+    """Single-class rules that define a primitive: anything in @layer components, anything built with
+    @apply, and plain CSS rules named like one (.btn, .card, .badge). Nested rules (`&:focus { }`) are read
+    as part of their parent, not instead of it."""
+    clean = strip_comments(text, css=True)
+    out = []
+    for r in css_rules(clean):
+        sm = re.fullmatch(r"\.([A-Za-z][\w-]*)", r["selector"])
+        if not sm:
+            continue
+        name, body = sm.group(1), r["body"]
+        utilities = [t for a in re.findall(r"@apply\s+([^;]+);?", body) for t in a.split() if t != "!important"]
+        in_layer = any(re.match(r"@layer\s+components\b", x) for x in r["ancestors"])
+        kind = class_kind(name)
+        if not utilities and not in_layer and not (kind and body.count(":") >= 2):
+            continue
+        out.append({"class": name, "file": path, "line": line_of(clean, r["start"]), "utilities": utilities, "in_layer": in_layer, "kind": kind})
+    return out
+
+
+def headless_usage(text: str) -> dict[str, dict]:
+    """Headless primitives assembled in this file: {primitive: {"parts": {part: [class strings]}, "locals": set}}."""
+    ns: dict[str, str] = {}
+    for m in re.finditer(r"import\s*\{([^}]*)\}\s*from\s*[\"'](?:radix-ui|@base-ui(?:-components)?/react(?:/[\w-]+)?|@ark-ui/react(?:/[\w-]+)?)[\"']", text):
+        for part in m.group(1).split(","):
+            bits = [b.strip() for b in part.strip().split(" as ")]
+            if bits[0] and bits[0][0].isupper() and bits[0] not in HEADLESS_SKIP:
+                ns[bits[-1]] = bits[0]
+    for m in re.finditer(r"import\s+\*\s+as\s+(\w+)\s+from\s*[\"']@radix-ui/react-([\w-]+)[\"']", text):
+        prim = "".join(p.capitalize() for p in m.group(2).split("-"))
+        if prim not in HEADLESS_SKIP and prim not in ("Icons",):
+            ns[m.group(1)] = prim
+    found: dict[str, dict] = {}
+
+    def add(prim, part, pos, local):
+        seg = text[pos:pos + 1200]
+        cut = seg.find("<")
+        seg = seg if cut < 0 else seg[:cut]
+        cm = re.search(r"\bclassName\s*=\s*(\"[^\"]*\"|'[^']*'|\{`[^`]*`\}|\{\"[^\"]*\"\})", seg)
+        cls = re.sub(r"\s+", " ", cm.group(1).strip("{}`\"'")).strip() if cm else ""
+        f = found.setdefault(prim, {"parts": {}, "locals": set()})
+        f["parts"].setdefault(part, []).append(cls)
+        f["locals"].add(local)
+
+    for local, prim in ns.items():
+        for m in re.finditer(r"<" + re.escape(local) + r"\.([A-Z]\w*)", text):
+            add(prim, m.group(1), m.end(), local)
+    for m in re.finditer(r"import\s*\{([^}]*)\}\s*from\s*[\"']@headlessui/react[\"']", text):
+        names = [b.strip().split(" as ")[-1].strip() for b in m.group(1).split(",") if b.strip()]
+        for prim in HUI_PRIMITIVES & set(names):
+            for n in names:
+                if n == prim or n.startswith(prim):
+                    part = n[len(prim):] or "Root"
+                    for t in re.finditer(r"<" + re.escape(n) + r"(?![\w.])", text):
+                        add(prim, part, t.end(), n)
+            for t in re.finditer(r"<" + re.escape(prim) + r"\.([A-Z]\w*)", text):
+                add(prim, t.group(1), t.end(), prim)
+    return found
+
+
+def is_toggle(text: str, off: int) -> bool:
+    """A selectable chip, tab or switch: pressed/selected state in its attributes, or a class attribute that picks
+    between two looks (`on ? "bg-text text-bg" : "bg-panel"`)."""
+    start = text.rfind("<", 0, off)
+    start = start if start >= 0 else max(0, off - 600)
+    seg = text[start:off + 600]
+    end = re.search(r"(?<!=)>", seg[off - start:])  # the end of the tag, not an arrow function's =>
+    seg = seg[:off - start + (end.start() if end else len(seg))]
+    if re.search(r"aria-(?:pressed|selected|checked)\b|role\s*=\s*[\"'](?:tab|switch|option|radio|checkbox|menuitemradio|menuitemcheckbox)[\"']", seg):
+        return True
+    cm = re.search(r"\bclass(?:Name)?\s*=\s*\{(.{0,600})", text[off:off + 700], flags=re.S)
+    return bool(cm and re.search(r"\?\s*[\"'`][^\"'`]*\b(?:bg|border)-[^\"'`]*[\"'`]\s*:\s*[\"'`][^\"'`]*\b(?:bg|border)-", cm.group(1)))
+
+
+def find_component_candidates(root: str, files: list[str], components: list[dict], project: dict) -> tuple[list[dict], list[dict]]:
+    """Primitives screens rebuild instead of using a component, and the primitive components that exist.
+    Empty on a site with no component framework (plain HTML/CSS): there the CSS class is the component."""
+    if not project.get("component_framework"):
+        return [], []
+
+    def skip(path):
+        return "design-catalog" in path or re.search(r"\.(test|spec|stories)\.", path)
+
+    code = {rel(root, f): read(f) for f in files if os.path.splitext(f)[1].lower() in CODE_EXT and not skip(rel(root, f))}
+    css_classes = []
+    for f in files:
+        r = rel(root, f)
+        if skip(r):
+            continue
+        if os.path.splitext(f)[1].lower() in STYLE_EXT:
+            css_classes.extend(css_component_classes(read(f), r))
+    for r, text in code.items():
+        for m in re.finditer(r"<style[^>]*>(.*?)</style>", text, flags=re.S):
+            css_classes.extend(css_component_classes(m.group(1), r))
+    by_class = {}
+    for c in css_classes:
+        by_class.setdefault(c["class"], c)
+    for c in by_class.values():
+        c["uses"], c["files"], c["tags"], c["visual"], c["implemented_in"] = 0, Counter(), Counter(), visual_set(c["utilities"]), set()
+    names = set(by_class)
+    attrs = {path: class_strings(text) for path, text in code.items()}
+
+    # existing shared primitive components, and the shared UI folder they live in
+    library = []
+    for kind, accepted in EXISTING_NAMES.items():
+        hits = [c for c in components if c["name"] in accepted]
+        hits.sort(key=lambda c: ("/ui/" not in "/" + c["file"], -c["usages"]))
+        if hits:
+            library.append({"kind": kind, "name": hits[0]["name"], "file": hits[0]["file"], "usages": hits[0]["usages"]})
+    existing_by_kind = {x["kind"]: x for x in library}
+    existing_files = {x["file"] for x in library}
+
+    def in_library(path):
+        """A file of the shared UI library: it implements primitives, it does not rebuild them."""
+        return path in existing_files or "/ui/" in "/" + path
+
+    # pass 1: uses of each component class on screens, and the elements they sit on. A library file using the
+    # class (Button.tsx rendering className="btn") implements it; that is not a use.
+    for path, items in attrs.items():
+        for s, line, tag, _ in items:
+            for t in s.split():
+                if t in names:
+                    if in_library(path):
+                        by_class[t]["implemented_in"].add(path)
+                        continue
+                    by_class[t]["uses"] += 1
+                    by_class[t]["files"][path] += 1
+                    by_class[t]["tags"][tag or "?"] += 1
+    # a class with no telling name (.primary-action) gets its kind from the elements that use it
+    for c in by_class.values():
+        if c["kind"] is None and c["utilities"] and c["tags"]:
+            c["kind"] = kind_from_markup(c["tags"].most_common(1)[0][0], frozenset(c["utilities"]))
+    css_classes = [c for c in by_class.values() if c["kind"]]
+    for c in css_classes:
+        base = by_class.get(c["class"].split("-")[0])
+        c["axis"], c["value"] = variant_of(c["class"], base["visual"] if base is not None and base is not c else None, c["visual"])
+
+    headless: dict[str, dict] = {}
+    copies, markup = [], []
+    for path, text in code.items():
+        hl = headless_usage(text)
+        hl_locals = set()
+        for prim, info in hl.items():
+            hl_locals |= info["locals"]
+            if in_library(path):
+                headless.setdefault(prim, {"files": {}, "wrappers": []})["wrappers"].append(path)
+                continue
+            headless.setdefault(prim, {"files": {}, "wrappers": []})["files"][path] = info["parts"]
+        if in_library(path):
+            continue
+        # pass 2: class strings that do not use a component class: hand copies of one, or repeated markup
+        for s, line, tag, off in attrs[path]:
+            toks = s.split()
+            if any(t in names for t in toks):
+                continue
+            if tag and tag.split(".")[0] in hl_locals:
+                continue  # part of a headless primitive: reported with its structure
+            if is_toggle(text, off):
+                continue  # a selectable chip or tab: a different job from a button
+            vis = visual_set(toks)
+            best = None
+            for c in css_classes:
+                if c["axis"] == "part" or len(c["visual"]) < 4:
+                    continue
+                shared = len(c["visual"] & vis)
+                if shared >= max(4, math.ceil(0.7 * len(c["visual"]))) and (best is None or shared / len(c["visual"]) > best[0]):
+                    best = (shared / len(c["visual"]), c)
+            if best:
+                c = best[1]
+                extra = sorted(vis - c["visual"])
+                copies.append({"of": c["class"], "kind": c["kind"], "file": path, "line": line, "tag": tag, "classes": s[:200], "extra": extra, "missing": sorted(c["visual"] - vis), "colors": [t for t in extra if (classify_token(t) or {}).get("category") == "color"]})
+                continue
+            kind = kind_from_markup(tag, frozenset(toks))
+            if kind and len(vis) >= 4:
+                markup.append({"kind": kind, "file": path, "line": line, "tag": tag, "classes": s, "visual": vis})
+
+    # primitives written out by hand in several files, grouped into looks (nearly the same classes = one look)
+    inline = []
+    for kind in sorted({m["kind"] for m in markup}):
+        items = [x for x in markup if x["kind"] == kind]
+        fs = sorted({i["file"] for i in items})
+        if len(fs) < 2:
+            continue
+        looks: list[dict] = []
+        for m in items:
+            for g in looks:
+                if len(g["visual"] & m["visual"]) / len(g["visual"] | m["visual"]) >= 0.75:
+                    g["items"].append(m)
+                    break
+            else:
+                looks.append({"visual": m["visual"], "items": [m]})
+        looks.sort(key=lambda g: -len(g["items"]))
+        inline.append({"kind": kind, "uses": len(items), "files": fs, "looks": len(looks), "classes": Counter(i["classes"] for i in looks[0]["items"]).most_common(1)[0][0][:200], "locations": [f"{i['file']}:{i['line']}" for i in items][:12]})
+
+    cands: dict[str, dict] = {}
+
+    def cand(kind, name):
+        return cands.setdefault(name, {"name": name, "kind": kind, "uses": 0, "files": set(), "sources": [], "variants": [], "sizes": [], "parts": [], "copies": []})
+
+    for c in css_classes:
+        # a pattern, not a one-off: used at least twice, in at least two files
+        if c["uses"] < 2 or len(c["files"]) < 2:
+            continue
+        k = cand(c["kind"], PRIMITIVE_NAMES.get(c["kind"], c["kind"].capitalize()))
+        axis, val = c["axis"], c["value"]
+        src = {"type": "css-class", "class": c["class"], "file": c["file"], "line": c["line"], "utilities": c["utilities"], "uses": c["uses"], "files": sorted(c["files"]), axis: val}
+        if c["implemented_in"]:
+            # the library already builds on this class; screens that use the class directly bypass it
+            src["implemented_in"] = sorted(c["implemented_in"])
+            k.setdefault("implemented_in", set()).update(c["implemented_in"])
+        k["sources"].append(src)
+        if axis == "part":
+            k["parts"].append(val)  # .card-header: structure for the component (CardHeader), not a variant
+            continue
+        (k["sizes"] if axis == "size" else k["variants"]).append(val)
+        k["uses"] += c["uses"]
+        k["files"] |= set(c["files"])
+    for cp in copies:
+        k = cand(cp["kind"], PRIMITIVE_NAMES.get(cp["kind"], cp["kind"].capitalize()))
+        k["copies"].append({kk: vv for kk, vv in cp.items() if kk != "kind"})
+        k["uses"] += 1
+        k["files"].add(cp["file"])
+    for r in inline:
+        k = cand(r["kind"], PRIMITIVE_NAMES[r["kind"]])
+        k["uses"] += r["uses"]
+        k["files"] |= set(r["files"])
+        k["sources"].append({"type": "inline", **r})
+    # a second component doing the job of an existing canonical one (PrimaryButton next to Button)
+    for kind, ex in existing_by_kind.items():
+        for c in components:
+            if c["kind"] == kind and c["name"] != ex["name"] and c["usages"] and c["name"] not in EXISTING_NAMES.get(kind, ()) and "/ui/" not in "/" + c["file"]:
+                k = cand(kind, PRIMITIVE_NAMES[kind])
+                k["uses"] += c["usages"]
+                k["files"] |= set(c["used_in"])
+                k["sources"].append({"type": "component", "component": c["name"], "file": c["file"], "uses": c["usages"], "files": c["used_in"]})
+    for prim, info in headless.items():
+        hand = info["files"]
+        kind = prim.lower()
+        name = PRIMITIVE_NAMES.get(kind, prim)
+        has_wrapper = bool(info["wrappers"]) or kind in existing_by_kind
+        if len(hand) < 2 and not (has_wrapper and hand):
+            continue
+        parts = Counter(p for ps in hand.values() for p in ps)
+        part_variants = {}
+        for p in parts:
+            # a part styled with a component class (<Dialog.Close className="btn">) is a use of that class
+            strings = {cls for ps in hand.values() for cls in ps.get(p, []) if cls and not any(t in names for t in cls.split())}
+            if strings:
+                part_variants[p] = len(strings)
+        optional = {"Root", "Portal", "Trigger", "Description"}
+        k = cand(kind, name)
+        k["uses"] += len(hand)
+        k["files"] |= set(hand)
+        k["sources"].append({"type": "headless", "primitive": prim, "files": sorted(hand), "wrappers": info["wrappers"], "parts": {p: n for p, n in parts.most_common()}, "part_variants": part_variants, "same_structure": len({frozenset(ps) - optional for ps in hand.values()}) == 1})
+
+    out = []
+    for k in cands.values():
+        real = [x for x in k["sources"] if not (x["type"] == "css-class" and "part" in x)]
+        if not real and len(k["copies"]) < 2:
+            continue  # only sub-part classes (.modal-backdrop) or a single copy: not a primitive to ask about
+        k["files"] = sorted(k["files"])
+        ex = existing_by_kind.get(k["kind"])
+        if ex is None and k.get("implemented_in"):
+            f = sorted(k["implemented_in"])[0]
+            comp = next((c for c in components if c["file"] == f), None)
+            ex = {"name": comp["name"] if comp else k["name"], "file": f, "usages": comp["usages"] if comp else 0}
+        if ex is None:
+            w = next((s["wrappers"][0] for s in k["sources"] if s["type"] == "headless" and s["wrappers"]), None)
+            ex = {"name": k["name"], "file": w, "usages": 0} if w else None
+        k["implemented_in"] = sorted(k.get("implemented_in", ()))
+        k["existing"] = ex
+        k["action"] = "adopt" if ex else "create"
+        k["evidence"] = candidate_evidence(k)
+        out.append(k)
+    out.sort(key=lambda k: (list(PRIMITIVE_NAMES).index(k["kind"]) if k["kind"] in PRIMITIVE_NAMES else 99, -k["uses"]))
+    return out, library
+
+
+def candidate_evidence(k: dict) -> str:
+    """One plain line: what repeats, how often, where."""
+    bits = []
+    css = [s for s in k["sources"] if s["type"] == "css-class" and "part" not in s]
+    part_classes = [s for s in k["sources"] if s["type"] == "css-class" and "part" in s]
+    if k.get("implemented_in") and css:
+        bits.append(" and ".join(f".{s['class']}" for s in css) + f" used directly {sum(s['uses'] for s in css)} times in {len({f for s in css for f in s['files']})} files, though {', '.join(k['implemented_in'])} is built on it")
+        css = []
+    if len(css) == 1:
+        s = css[0]
+        bits.append(f"class .{s['class']}, {s['uses']} use{'s' if s['uses'] != 1 else ''} in {len(s['files'])} file{'s' if len(s['files']) != 1 else ''}")
+    elif css:
+        bits.append("classes " + " and ".join(f".{s['class']} ({s['uses']} use{'s' if s['uses'] != 1 else ''} in {len(s['files'])} file{'s' if len(s['files']) != 1 else ''})" for s in css))
+    for s in k["sources"]:
+        if s["type"] == "inline":
+            what = {"button": "buttons", "input": "inputs", "textarea": "text areas", "select": "selects", "card": "cards", "badge": "badges"}.get(s["kind"], s["kind"])
+            bits.append(f"the same {s['kind']} classes written out {s['uses']} times in {len(s['files'])} files" if s["looks"] == 1 else f"{what} written out by hand {s['uses']} times in {len(s['files'])} files, in {s['looks']} different looks")
+        elif s["type"] == "component":
+            bits.append(f"{s['component']} ({s['file']}, {s['uses']} use{'s' if s['uses'] != 1 else ''}) is a second {s.get('kind', k['kind'])} component")
+        elif s["type"] == "headless":
+            n = len(s["files"])
+            parts = " + ".join(p for p in s["parts"] if p not in ("Root", "Portal", "Trigger", "Description"))
+            same = f"same {s['primitive']} structure ({parts}) in {n} files" if s["same_structure"] else f"{s['primitive']} ({parts}) assembled by hand in {n} files"
+            styled = [f"{p.lower()} identical" if v == 1 else f"{p.lower()} in {v} versions" for p, v in s["part_variants"].items() if p in ("Overlay", "Content", "Close", "Trigger", "Panel", "Backdrop", "Popup", "Thumb", "Track", "Range")]
+            bits.append(same + (f" ({', '.join(styled)})" if styled else ""))
+    if part_classes:
+        bits.append("parts " + ", ".join(f".{s['class']}" for s in part_classes))
+    if k["copies"]:
+        cp = k["copies"]
+        hint = sorted({c for x in cp for c in x["colors"]})
+        bits.append(f"{len(cp)} hand-copied variant{'s' if len(cp) != 1 else ''}" + (f" ({', '.join(hint)})" if hint else "") + f" at {', '.join(x['file'] + ':' + str(x['line']) for x in cp[:3])}")
+    if k.get("existing") and k["existing"].get("file") and not k.get("implemented_in"):
+        bits.append(f"{k['existing']['name']} already exists at {k['existing']['file']}; these bypass it")
+    return f"{k['name']}: " + "; ".join(bits)
+
+
 # ---------------------------------------------------------------- scan
 
 def scan(root: str) -> dict:
@@ -703,6 +1170,7 @@ def scan(root: str) -> dict:
                 fonts_next.append("local font (next/font/local)")
 
     components = find_components(root, files)
+    candidates, library = find_component_candidates(root, files, components, project)
 
     # categories summary
     by_cat: dict[str, dict] = defaultdict(dict)
@@ -756,6 +1224,8 @@ def scan(root: str) -> dict:
         "project": {**project, "tailwind_version": tw_version, "tailwind_v4_theme_files": v4_theme_files, "tailwind_v3_directive_files": v3_directives, "tailwind_import_files": imports_tailwind, "next_fonts": sorted(set(fonts_next))},
         "routes": routes,
         "components": components,
+        "component_candidates": candidates,
+        "component_library": library,
         "tailwind": {
             "by_category": {cat: dict(sorted(toks.items(), key=lambda kv: -kv[1]["count"])) for cat, toks in by_cat.items()},
             "variants": dict(variants.most_common()),
@@ -839,6 +1309,21 @@ def to_markdown(scan_result: dict) -> str:
         a("")
         for kind, items in d["duplicate_component_kinds"].items():
             a(f"- **{kind}**: " + "; ".join(f"{i['name']} ({i['file']}, {i['usages']} uses)" for i in items))
+    a("")
+    a("## Component candidates")
+    a("")
+    lib = scan_result.get("component_library") or []
+    if lib:
+        a("Shared primitives that exist: " + ", ".join(f"{x['name']} ({x['file']}, {x['usages']} uses)" for x in lib) + ".")
+        a("")
+    cands = scan_result.get("component_candidates") or []
+    if cands:
+        a("Primitives the screens rebuild instead of using a component (from source, so closed dialogs and unmeasured states count):")
+        a("")
+        for k in cands:
+            a(f"- **{k['evidence']}**. {k['uses']} uses in {len(k['files'])} files; {'move them onto ' + k['existing']['file'] if k['action'] == 'adopt' else 'no component yet'}.")
+    else:
+        a("- none: no CSS component classes, repeated class strings or hand-assembled headless primitives")
     a("")
     a("## Tailwind usage")
     a("")
