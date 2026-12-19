@@ -89,7 +89,7 @@ export function DialogTitle({ className, ...props }: ComponentProps<typeof D.Tit
 
 ## Card, Badge, others
 
-- **Card**: `Card` with the container classes; `CardHeader`, `CardTitle`, `CardContent` only if the screens repeat that inner structure. Padding variants only if two paddings were approved as intended.
+- **Card**: `Card` with the container classes; `CardHeader`, `CardTitle`, `CardContent` only if the screens repeat that inner structure (the scan lists part classes like `.card-header` under `parts`). Padding variants only if two paddings were approved as intended.
 - **Badge or Chip**: one shape, a `tone` variant per colour pair measured (`neutral`, `danger`, `success`…). A selectable chip (pressed state) is its own component, not a Badge.
 - **Other headless primitives** the scan found assembled by hand (Slider, Popover, Select, Tabs): the same pattern as Dialog, one wrapper exporting the styled parts.
 

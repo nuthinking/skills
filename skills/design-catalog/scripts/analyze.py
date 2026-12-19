@@ -1212,7 +1212,10 @@ def library_place(scan: dict | None) -> dict:
 def short_evidence(c: dict) -> str:
     """The one clause the owner reads: 'class .btn, 23 uses in 12 files, 1 hand-copied variant'."""
     bits = []
-    css = [s for s in c.get("sources", []) if s["type"] == "css-class"]
+    css = [s for s in c.get("sources", []) if s["type"] == "css-class" and "part" not in s]
+    if c.get("implemented_in") and css:
+        bits.append(f"class .{css[0]['class']} used directly {sum(s['uses'] for s in css)} times instead of the component")
+        css = []
     if len(css) == 1:
         n = len(css[0]["files"])
         bits.append(f"class .{css[0]['class']}, {css[0]['uses']} use{'s' if css[0]['uses'] != 1 else ''} in {n} file{'s' if n != 1 else ''}")
@@ -1243,6 +1246,9 @@ def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dic
     cands = [dict(c) for c in (scan or {}).get("component_candidates") or []]
     library = (scan or {}).get("component_library") or []
     have = {c["kind"] for c in cands} | {x["kind"] for x in library}
+    if scan and not (scan.get("project") or {}).get("component_framework"):
+        # a plain HTML/CSS site: its CSS classes are its components; nothing to ask
+        return [], {**place, "existing": [], "scanned": True, "no_framework": True}
     measured_by_area = defaultdict(list)
     for d in comp_dec:
         measured_by_area[d["area"]].append(d)
@@ -1273,7 +1279,8 @@ def library_decisions(scan: dict | None, comp_dec: list[dict]) -> tuple[list[dic
         name = c["name"]
         file_name = (name if place["pascal_files"] else re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()) + place["ext"]
         target = c["existing"]["file"] if c.get("existing") and c["existing"].get("file") else f"{place['folder']}/{file_name}"
-        classes = [s["class"] for s in c.get("sources", []) if s["type"] == "css-class"]
+        # a class the library is built on stays; one the new component replaces goes once unused
+        classes = [s["class"] for s in c.get("sources", []) if s["type"] == "css-class" and not s.get("implemented_in")]
         look = f"today's most-used look ({describe_sig(area or 'card', top['signature'])}, {top['count']}× on {len(top['screens'])} screen{'s' if len(top['screens']) != 1 else ''})" if top else "today's most-used look"
         if c["action"] == "adopt":
             proposal = f"Use {name} from {target} everywhere: move the {c['uses']} places that rebuild it onto it, adding a variant only for a look it cannot express yet."
@@ -1519,6 +1526,8 @@ def build_groups(decisions: list[dict], meta: dict, tokens: dict) -> list[dict]:
     if lib:
         items = "; ".join(f"{d['id']} {d['name']} ({d['short']})" for d in lib)
         add("library", "Shared components", f"The screens rebuild these instead of using a component: {items}. Each becomes one component (or uses the one that exists), built from today's look so nothing on screen moves, and every use moves onto it." + (f" Already shared and used: {have}." if have else "") + " Answer per component (\"U1 yes, U3 no\").", lib, "library")
+    elif meta.get("library", {}).get("no_framework"):
+        add("library", "Shared components", "No component framework (a plain HTML/CSS site): its CSS classes are its components. Nothing to decide.", [], "info")
     elif not meta.get("library", {}).get("scanned"):
         add("library", "Shared components", "Source not scanned, so components were not checked. Run scan_source.py and analyse again.", [], "info")
     else:

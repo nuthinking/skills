@@ -58,7 +58,7 @@ followed by the collector. Do this for a handful of elements where behaviour mus
 window.__dc = { filter: "[role=dialog], [role=alertdialog], dialog[open]", label: "settings-delete-open__1280" }
 ```
 
-With `snapshot.mjs`, `--open "/settings::button[data-delete]"` clicks the trigger after snapshotting `/settings`, saves the opened dialog as `settings__1280__open-1`, and presses Escape. The analysis groups these into a measured dialog family (`M` decisions, with their widths as sizes); the shared structure that never shows (overlay, close button) comes from the scan.
+With `snapshot.mjs`, `--open "/settings::button[data-delete]"` clicks the trigger after snapshotting `/settings`, saves the dialog that click opened (not one already on the page, such as a cookie banner) as `settings__1280__open-1`, and presses Escape, also after a failed open. An entry without `::`, or for a path not in `--paths`, is reported and skipped. The analysis groups these into a measured dialog family (`M` decisions, with their widths as sizes); the shared structure that never shows (overlay, close button) comes from the scan.
 
 ### What the collector cannot see
 

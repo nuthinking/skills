@@ -355,6 +355,86 @@ class LibraryTests(unittest.TestCase):
         mapping = compare.Mapping(json.loads(json.dumps(result, default=lambda o: sorted(o) if isinstance(o, set) else str(o))), False)
         self.assertTrue(any(i.startswith("U") for i in mapping.approved_ids))
 
+    def small_project(self, deps: dict, files: dict[str, str]) -> dict:
+        write(os.path.join(self.tmp, "package.json"), json.dumps({"name": "small", "dependencies": deps, "devDependencies": {"tailwindcss": "^4.1.0"}}))
+        for path, text in files.items():
+            write(os.path.join(self.tmp, path), text)
+        return scan_source.scan(self.tmp)
+
+    REACT = {"react": "19.0.0", "next": "16.0.0"}
+    BTN_CSS = '@import "tailwindcss";\n@layer components {\n  .btn { @apply inline-flex items-center rounded-full bg-text px-6 py-3 font-medium text-bg; }\n}\n'
+
+    def test_wrapper_component_is_not_a_bypass(self):
+        # Button.tsx is built on .btn and every screen uses <Button>: nothing to ask
+        files = {"src/app/globals.css": self.BTN_CSS,
+                 "src/components/ui/Button.tsx": 'export function Button(p: any) { return <button className="btn" {...p} />; }\n',
+                 "src/app/page.tsx": 'import { Button } from "@/components/ui/Button";\nexport default function A() { return <main><Button>Go</Button><Button>Stop</Button></main>; }\n',
+                 "src/app/b/page.tsx": 'import { Button } from "@/components/ui/Button";\nexport default function B() { return <Button>Save</Button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])
+        # two screens using the class directly do bypass it; the class stays, because the component is built on it
+        write(os.path.join(self.tmp, "src/app/c/page.tsx"), 'export default function C() { return <button className="btn">x</button>; }\n')
+        write(os.path.join(self.tmp, "src/app/d/page.tsx"), 'export default function D() { return <a className="btn mt-2">y</a>; }\n')
+        r = scan_source.scan(self.tmp)
+        b = r["component_candidates"][0]
+        self.assertEqual((b["name"], b["action"], b["existing"]["file"], b["uses"]), ("Button", "adopt", "src/components/ui/Button.tsx", 2))
+        self.assertIn("is built on it", b["evidence"])
+        dec, _ = analyze.library_decisions(r, [])
+        self.assertEqual(dec[0]["retire"], [])
+
+    def test_part_classes_are_not_variants(self):
+        css = ('@import "tailwindcss";\n@layer components {\n  .card { @apply rounded-card border border-line bg-bg p-6 shadow-sm; }\n'
+               '  .card-header { @apply mb-4 flex items-center; }\n  .card-title { @apply text-lg font-semibold; }\n'
+               '  .card-elevated { @apply rounded-card bg-bg p-6 shadow-lg; }\n  .modal-backdrop { @apply fixed inset-0 bg-black/50; }\n}\n')
+        page = lambda n: f'export default function P{n}() {{ return <div className="card"><div className="card-header"><h2 className="card-title">t</h2></div></div>; }}\n'  # noqa: E731
+        files = {"src/app/globals.css": css, "src/app/page.tsx": page(1), "src/app/x/page.tsx": page(2),
+                 "src/app/y/page.tsx": 'export default function Y() { return <div><div className="card-elevated" /><div className="modal-backdrop" /></div>; }\n',
+                 "src/app/z/page.tsx": 'export default function Z() { return <div><div className="card-elevated" /><div className="modal-backdrop" /></div>; }\n'}
+        r = self.small_project(self.REACT, files)
+        names = {c["name"]: c for c in r["component_candidates"]}
+        self.assertNotIn("Dialog", names)  # only a sub-part class (.modal-backdrop): not a primitive to ask about
+        card = names["Card"]
+        self.assertEqual(sorted(card["variants"]), ["default", "elevated"])
+        self.assertEqual(sorted(card["parts"]), ["header", "title"])
+        self.assertEqual(card["uses"], 4)  # .card and .card-elevated; the parts do not count
+        self.assertIn("parts .card-header, .card-title", card["evidence"])
+
+    def test_nested_css_rule(self):
+        css = '@import "tailwindcss";\n@layer components {\n  .field {\n    @apply w-full rounded-control border border-line px-4 py-3;\n    &:focus { outline: none; }\n    &::placeholder { color: gray; }\n  }\n}\n'
+        files = {"src/app/globals.css": css, "src/app/page.tsx": 'export default function A() { return <input className="field" />; }\n',
+                 "src/app/b/page.tsx": 'export default function B() { return <input className="field" />; }\n'}
+        r = self.small_project(self.REACT, files)
+        f = next(c for c in r["component_candidates"] if c["name"] == "Input")
+        self.assertEqual(f["sources"][0]["utilities"], ["w-full", "rounded-control", "border", "border-line", "px-4", "py-3"])
+
+    def test_plain_html_site_is_not_asked(self):
+        files = {"styles.css": self.BTN_CSS, "index.html": '<a class="btn" href="/">Home</a>\n', "about.html": '<button class="btn">Send</button>\n'}
+        r = self.small_project({}, files)
+        self.assertIsNone(r["project"]["component_framework"])
+        self.assertEqual(r["component_candidates"], [])
+        dec, meta = analyze.library_decisions(r, [])
+        self.assertEqual(dec, [])
+        groups = analyze.build_groups([], {"colors": {"hue_groups": []}, "library": meta}, {})
+        self.assertIn("plain HTML/CSS", groups[-1]["proposal"])
+
+    def test_library_folder_is_not_rebuilding(self):
+        card = '"rounded-lg border border-line bg-bg p-4 shadow-sm"'
+        files = {"src/components/ui/alert.tsx": f'export function Alert() {{ return <div className={card} />; }}\n',
+                 "src/components/ui/popover.tsx": f'export function PopoverBox() {{ return <div className={card} />; }}\n',
+                 "src/app/page.tsx": f'export default function A() {{ return <div className={card} />; }}\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # one screen file; the ui/ files implement, they do not rebuild
+
+    def test_single_use_class_and_toggles(self):
+        files = {"src/app/globals.css": self.BTN_CSS, "src/app/page.tsx": 'export default function A() { return <button className="btn">x</button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # one use is not a pattern
+        chip = 'className={`rounded-full border-2 px-4 py-2 font-medium ${on ? "border-text bg-text" : "border-transparent bg-panel"}`}'
+        files = {"src/app/a/page.tsx": f'export default function A() {{ return <button type="button" {chip}>a</button>; }}\n',
+                 "src/app/b/page.tsx": 'export default function B() { return <button aria-pressed={on} className="rounded-full bg-panel px-4 py-2 font-medium">b</button>; }\n'}
+        r = self.small_project(self.REACT, files)
+        self.assertEqual(r["component_candidates"], [])  # selectable chips are not buttons
+
     def test_library_group_without_candidates(self):
         fake_project(self.tmp)
         out = os.path.join(self.tmp, ".design-catalog")
